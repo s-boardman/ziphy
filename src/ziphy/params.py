@@ -479,9 +479,8 @@ def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
                 if var_str not in specific_matches:
                     specific_matches.append(var_str)
                 break
-            if var_std and var_std in std_set:
-                if var_str not in std_matches:
-                    std_matches.append(var_str)
+            if var_std in std_set and var_str not in std_matches:
+                std_matches.append(var_str)
     return specific_matches if specific_matches else std_matches
 
 
