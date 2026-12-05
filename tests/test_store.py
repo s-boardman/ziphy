@@ -88,7 +88,9 @@ def test_open_gcs_zarr_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "anon" not in calls["kwargs"]
 
 
-def test_open_gcs_kerchunk_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_kerchunk_anon_defaults_to_anon_flag_without_remote_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: dict[str, Any] = {}
 
     def fake_open_dataset(
@@ -111,11 +113,45 @@ def test_open_gcs_kerchunk_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> N
     assert calls["engine"] == "kerchunk"
     assert calls["storage_options"] is not None
     remote_options = calls["storage_options"]["remote_options"]
+    assert remote_options["anon"] is True
+    assert "token" not in remote_options
+
+
+def test_open_kerchunk_gcs_remote_protocol_anon_uses_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, Any] = {}
+
+    def fake_open_dataset(
+        source: str,
+        *,
+        engine: str,
+        storage_options: dict[str, Any] | None = None,
+        open_dataset_options: dict[str, Any] | None = None,
+    ) -> xr.Dataset:
+        calls["source"] = source
+        calls["engine"] = engine
+        calls["storage_options"] = storage_options
+        calls["open_dataset_options"] = open_dataset_options
+        return xr.Dataset({"x": (("t",), np.array([1.0]))}, coords={"t": [0]})
+
+    monkeypatch.setattr("ziphy.store.xr.open_dataset", fake_open_dataset)
+
+    opened = open_datastore(
+        "https://example.com/refs.json",
+        StoreOptions(anon=True, remote_protocol="gcs"),
+    )
+    assert opened.backend == "kerchunk"
+    assert calls["engine"] == "kerchunk"
+    assert calls["storage_options"] is not None
+    remote_options = calls["storage_options"]["remote_options"]
     assert remote_options["token"] == "anon"
     assert "anon" not in remote_options
 
 
 def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
     class _DummyFS:
         def exists(self, path: str) -> bool:
             return False
@@ -124,7 +160,7 @@ def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.Mon
             return {"source": source}
 
     def fake_filesystem(protocol: str, **kwargs: Any) -> _DummyFS:
-        assert protocol == "https"
+        calls.append((protocol, kwargs))
         return _DummyFS()
 
     def fake_open_zarr(*args: Any, **kwargs: Any) -> xr.Dataset:
@@ -134,4 +170,9 @@ def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.Mon
     monkeypatch.setattr("ziphy.store.xr.open_zarr", fake_open_zarr)
 
     with pytest.raises(DatastoreOpenError, match="no Zarr metadata found at URL"):
-        open_datastore("https://data.dynamical.org/noaa/gefs/0p25deg.zarr")
+        open_datastore(
+            "https://data.dynamical.org/noaa/gefs/0p25deg.zarr",
+            StoreOptions(storage_options={"headers": {"Authorization": "Bearer token"}}),
+        )
+
+    assert calls == [("https", {"headers": {"Authorization": "Bearer token"}})]
