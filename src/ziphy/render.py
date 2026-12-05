@@ -394,8 +394,7 @@ def create_gif(
     )
 
     arrays = [
-        downsample_spatial(a, coarsen=config.coarsen, max_pixels=config.max_pixels)
-        for a in arrays
+        downsample_spatial(a, coarsen=config.coarsen, max_pixels=config.max_pixels) for a in arrays
     ]
 
     if mode == "ensemble_grid":

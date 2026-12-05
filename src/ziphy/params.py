@@ -320,9 +320,7 @@ def _extract_var_wmo_id(da: xr.DataArray) -> str | None:
 def _infer_registry_entry(da: xr.DataArray, var_name: str) -> MeteoParamEntry | None:
     wmo_id = _extract_var_wmo_id(da)
     std_name = str(da.attrs.get("standard_name", "")).strip().lower()
-    short_attr = str(
-        da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))
-    ).strip().lower()
+    short_attr = str(da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))).strip().lower()
     var_lower = var_name.lower()
 
     for entry in METEO_PARAM_REGISTRY:
@@ -348,8 +346,10 @@ def describe_var_metadata(ds: xr.Dataset, var_name: str) -> dict[str, str | None
         standard_name = entry.standard_names[0]
     wmo_id = _extract_var_wmo_id(da)
     if wmo_id is None and entry:
-        wmo_id = entry.param_ids[0] if entry.param_ids else (
-            entry.triplets[0] if entry.triplets else None
+        wmo_id = (
+            entry.param_ids[0]
+            if entry.param_ids
+            else (entry.triplets[0] if entry.triplets else None)
         )
     units = da.attrs.get("units") or da.attrs.get("GRIB_units")
     display_name = (
@@ -409,9 +409,7 @@ def _match_by_dataset_attrs(ds: xr.Dataset, query: str) -> tuple[list[str], str]
             return [str(m) for m in matches], "wmo_id attribute"
 
     if triplet is not None:
-        matches = [
-            name for name, da in ds.data_vars.items() if _extract_var_triplet(da) == triplet
-        ]
+        matches = [name for name, da in ds.data_vars.items() if _extract_var_triplet(da) == triplet]
         if matches:
             return [str(m) for m in matches], "wmo_triplet attribute"
 
@@ -464,9 +462,9 @@ def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
         var_lower = var_str.lower()
         var_wmo = _extract_var_wmo_id(da)
         var_triplet = _extract_var_triplet(da)
-        var_short = str(
-            da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))
-        ).strip().lower()
+        var_short = (
+            str(da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))).strip().lower()
+        )
         var_std = str(da.attrs.get("standard_name", "")).strip().lower()
 
         for entry in matching_entries:

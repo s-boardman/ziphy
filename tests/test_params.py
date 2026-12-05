@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import xarray as xr
-
 from ziphy.params import ParameterResolutionError, resolve_param, resolve_params
 
 

@@ -7,7 +7,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr.storage
-
 from ziphy.store import DatastoreOpenError, StoreOptions, open_datastore
 
 

@@ -6,7 +6,6 @@ from pathlib import Path
 
 import xarray as xr
 from PIL import Image
-
 from ziphy.render import RenderConfig, create_gif
 from ziphy.store import StoreOptions
 

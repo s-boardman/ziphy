@@ -295,6 +295,4 @@ def open_datastore(
     except DatastoreOpenError:
         raise
     except Exception as exc:
-        raise DatastoreOpenError(
-            f"Could not open '{source_str}' as {fmt}: {exc}"
-        ) from exc
+        raise DatastoreOpenError(f"Could not open '{source_str}' as {fmt}: {exc}") from exc

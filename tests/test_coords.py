@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-
 from ziphy.coords import (
     CoordinateResolutionError,
     SelectionSpec,
@@ -113,7 +112,7 @@ def test_unpinned_extra_dim_raises(aifs_ensemble_dataset: xr.Dataset) -> None:
 def test_bbox_handles_0_to_360_longitudes() -> None:
     times = pd.date_range("2026-12-01", periods=2, freq="6h")
     lats = np.linspace(90, -90, 19)  # descending latitude
-    lons = np.linspace(0, 350, 36)   # 0..360 longitude
+    lons = np.linspace(0, 350, 36)  # 0..360 longitude
     ds = xr.Dataset(
         {"t2m": (("time", "latitude", "longitude"), np.zeros((2, 19, 36)))},
         coords={"time": times, "latitude": lats, "longitude": lons},

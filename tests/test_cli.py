@@ -6,7 +6,6 @@ from pathlib import Path
 
 from PIL import Image
 from typer.testing import CliRunner
-
 from ziphy.cli import app
 
 runner = CliRunner()
