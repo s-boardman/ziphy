@@ -180,12 +180,12 @@ def _open_icechunk(source: str, options: StoreOptions) -> OpenedDatastore:
     )
 
 
-def _build_remote_options(options: StoreOptions, *, default_scheme: str = "") -> dict[str, Any]:
+def _build_remote_options(options: StoreOptions, *, protocol: str | None = None) -> dict[str, Any]:
     remote_opts = dict(options.storage_options or {})
     if not options.anon:
         return remote_opts
 
-    scheme = (options.remote_protocol or default_scheme).lower()
+    scheme = (protocol or options.remote_protocol or "").lower()
     if scheme in {"gs", "gcs"}:
         remote_opts.setdefault("token", "anon")
         remote_opts.pop("anon", None)
@@ -194,13 +194,64 @@ def _build_remote_options(options: StoreOptions, *, default_scheme: str = "") ->
     return remote_opts
 
 
+def _kerchunk_remote_protocols(refs: ReferenceFileSystem) -> list[str]:
+    protocols: list[str] = []
+
+    def add_protocol(ref: Any) -> None:
+        if callable(ref):
+            ref = ref()
+        protocol, _ = fsspec.core.split_protocol(ref)
+        if protocol and protocol.lower() != "file" and protocol not in protocols:
+            protocols.append(protocol)
+
+    for ref in refs.templates.values():
+        add_protocol(ref)
+
+    for ref in refs.references.values():
+        if callable(ref):
+            ref = ref()
+        if isinstance(ref, list) and ref[0]:
+            add_protocol(ref[0])
+    return protocols
+
+
 def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
-    remote_opts = _build_remote_options(options, default_scheme=urlparse(source).scheme)
+    remote_protocol = options.remote_protocol
+    source_protocol = urlparse(source).scheme.lower()
+    target_options = (
+        _build_remote_options(options, protocol=source_protocol)
+        if options.anon and source_protocol
+        else {}
+    )
+    references: Any = source
+    if options.anon and remote_protocol is None:
+        reference_fs = ReferenceFileSystem(
+            fo=source,
+            fs={},
+            asynchronous=True,
+            target_options=target_options or None,
+        )
+        remote_protocols = _kerchunk_remote_protocols(reference_fs)
+        if remote_protocols:
+            remote_protocol = remote_protocols[0]
+        if isinstance(reference_fs.references, dict):
+            references = {
+                "version": 1,
+                "refs": reference_fs.references,
+                "templates": {
+                    f"__ziphy_protocol_{index}": f"{protocol}://"
+                    for index, protocol in enumerate(remote_protocols)
+                },
+            }
+
+    remote_opts = _build_remote_options(options, protocol=remote_protocol)
     ref_kwargs: dict[str, Any] = {}
     if options.remote_protocol:
         ref_kwargs["remote_protocol"] = options.remote_protocol
     if remote_opts:
         ref_kwargs["remote_options"] = remote_opts
+    if target_options:
+        ref_kwargs["target_options"] = target_options
     if source.lower().rstrip("/").endswith((".parq", ".parquet")) or (
         not _is_remote_url(source) and Path(source).is_dir()
     ):
@@ -208,7 +259,7 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
 
     try:
         ds = xr.open_dataset(
-            source,
+            references,
             engine="kerchunk",
             storage_options=ref_kwargs or None,
             open_dataset_options={"group": options.group} if options.group else None,
@@ -218,7 +269,7 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
         # Fallback for Zarr v3 FsspecStore with ReferenceFileSystem
         target_proto = urlparse(source).scheme or "file"
         fs = ReferenceFileSystem(
-            fo=source,
+            fo=references,
             target_protocol=target_proto,
             asynchronous=True,
             **ref_kwargs,
@@ -241,6 +292,7 @@ def _open_zarr(source: str, options: StoreOptions) -> OpenedDatastore:
         storage_opts.setdefault("token", "anon")
         storage_opts.pop("anon", None)
 
+    mapper_fs: Any = None
     open_target: Any = source
     if scheme in {"s3", "gs", "gcs", "http", "https"} or storage_opts:
         mapper_fs = fsspec.filesystem(scheme or "file", **storage_opts)
@@ -270,7 +322,7 @@ def _open_zarr(source: str, options: StoreOptions) -> OpenedDatastore:
             last_exc = exc
     no_group_found = "No group found" in str(last_exc)
     if scheme in {"http", "https"} and no_group_found:
-        http_fs = fsspec.filesystem(scheme)
+        http_fs = mapper_fs if mapper_fs is not None else fsspec.filesystem(scheme, **storage_opts)
         has_zarr_root = any(
             http_fs.exists(f"{source.rstrip('/')}/{marker}")
             for marker in ("zarr.json", ".zgroup", ".zmetadata")

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 from typing import Any
 
+import fsspec
 import numpy as np
 import pytest
 import xarray as xr
 import zarr.storage
+from fsspec.implementations.reference import ReferenceFileSystem
 from ziphy.store import DatastoreOpenError, StoreOptions, open_datastore
 
 
@@ -88,7 +92,130 @@ def test_open_gcs_zarr_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "anon" not in calls["kwargs"]
 
 
-def test_open_gcs_kerchunk_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_kerchunk_anon_infers_gcs_filesystem(
+    kerchunk_json_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refs = json.loads(kerchunk_json_path.read_text())
+    coordinate_names = {"latitude", "longitude", "time"}
+    for key, ref in refs["refs"].items():
+        if isinstance(ref, list):
+            if key.split("/", 1)[0] in coordinate_names:
+                path, offset, length = ref
+                chunk = Path(path).read_bytes()[offset : offset + length]
+                refs["refs"][key] = f"base64:{base64.b64encode(chunk).decode('ascii')}"
+            else:
+                ref[0] = "gs://example-bucket/source.nc"
+    source = tmp_path / "gcs_refs.json"
+    source.write_text(json.dumps(refs))
+
+    gcs_filesystem = fsspec.get_filesystem_class("gs")
+    original_init = gcs_filesystem.__init__
+    calls: list[dict[str, Any]] = []
+    reference_inputs: list[Any] = []
+    original_reference_init = ReferenceFileSystem.__init__
+
+    def recording_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        calls.append(kwargs)
+        original_init(self, *args, **kwargs)
+
+    def recording_reference_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        reference_inputs.append(kwargs["fo"])
+        original_reference_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(gcs_filesystem, "__init__", recording_init)
+    monkeypatch.setattr(ReferenceFileSystem, "__init__", recording_reference_init)
+
+    opened = open_datastore(source, StoreOptions(anon=True))
+
+    assert opened.backend == "kerchunk"
+    assert any(options.get("token") == "anon" and "anon" not in options for options in calls)
+    assert isinstance(reference_inputs[0], str)
+    assert isinstance(reference_inputs[1], dict)
+
+
+def test_open_kerchunk_anon_uses_source_protocol_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, Any] = {}
+
+    class _ReferenceFS:
+        def __init__(
+            self,
+            *,
+            fo: str,
+            fs: dict[str, Any],
+            asynchronous: bool,
+            target_options: dict[str, Any] | None,
+        ) -> None:
+            calls["preload_target_options"] = target_options
+            self.templates: dict[str, str] = {}
+            self.references = {"data/0": ["gs://example-bucket/data", 0, 4]}
+
+    def fake_open_dataset(
+        source: Any,
+        *,
+        engine: str,
+        storage_options: dict[str, Any] | None = None,
+        open_dataset_options: dict[str, Any] | None = None,
+    ) -> xr.Dataset:
+        calls["storage_options"] = storage_options
+        return xr.Dataset({"x": (("t",), np.array([1.0]))}, coords={"t": [0]})
+
+    monkeypatch.setattr("ziphy.store.ReferenceFileSystem", _ReferenceFS)
+    monkeypatch.setattr("ziphy.store.xr.open_dataset", fake_open_dataset)
+
+    opened = open_datastore(
+        "s3://public-bucket/refs.json",
+        StoreOptions(anon=True),
+    )
+
+    assert opened.backend == "kerchunk"
+    assert calls["preload_target_options"] == {"anon": True}
+    assert calls["storage_options"]["target_options"] == {"anon": True}
+    assert calls["storage_options"]["remote_options"] == {"token": "anon"}
+
+
+def test_open_kerchunk_anon_preserves_s3_templates(
+    kerchunk_json_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refs = json.loads(kerchunk_json_path.read_text())
+    refs["templates"] = {
+        "chunk": "s3://example-bucket/source.nc",
+        "jinja_chunk": "s3://{{bucket}}/source.nc",
+    }
+    coordinate_names = {"latitude", "longitude", "time"}
+    for key, ref in refs["refs"].items():
+        if isinstance(ref, list):
+            if key.split("/", 1)[0] in coordinate_names:
+                ref[0] = Path(ref[0]).as_uri()
+            else:
+                ref[0] = "{{chunk}}"
+    source = tmp_path / "s3_template_refs.json"
+    source.write_text(json.dumps(refs))
+
+    s3_filesystem = fsspec.get_filesystem_class("s3")
+    original_init = s3_filesystem.__init__
+    calls: list[dict[str, Any]] = []
+
+    def recording_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        calls.append(kwargs)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(s3_filesystem, "__init__", recording_init)
+
+    opened = open_datastore(source, StoreOptions(anon=True))
+
+    assert opened.backend == "kerchunk"
+    assert any(options.get("anon") is True for options in calls)
+
+
+def test_open_kerchunk_gcs_remote_protocol_anon_uses_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: dict[str, Any] = {}
 
     def fake_open_dataset(
@@ -106,7 +233,10 @@ def test_open_gcs_kerchunk_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr("ziphy.store.xr.open_dataset", fake_open_dataset)
 
-    opened = open_datastore("gs://example-bucket/refs.json", StoreOptions(anon=True))
+    opened = open_datastore(
+        "https://example.com/refs.json",
+        StoreOptions(anon=True, remote_protocol="gcs"),
+    )
     assert opened.backend == "kerchunk"
     assert calls["engine"] == "kerchunk"
     assert calls["storage_options"] is not None
@@ -116,6 +246,8 @@ def test_open_gcs_kerchunk_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
     class _DummyFS:
         def exists(self, path: str) -> bool:
             return False
@@ -124,7 +256,7 @@ def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.Mon
             return {"source": source}
 
     def fake_filesystem(protocol: str, **kwargs: Any) -> _DummyFS:
-        assert protocol == "https"
+        calls.append((protocol, kwargs))
         return _DummyFS()
 
     def fake_open_zarr(*args: Any, **kwargs: Any) -> xr.Dataset:
@@ -134,4 +266,9 @@ def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.Mon
     monkeypatch.setattr("ziphy.store.xr.open_zarr", fake_open_zarr)
 
     with pytest.raises(DatastoreOpenError, match="no Zarr metadata found at URL"):
-        open_datastore("https://data.dynamical.org/noaa/gefs/0p25deg.zarr")
+        open_datastore(
+            "https://data.dynamical.org/noaa/gefs/0p25deg.zarr",
+            StoreOptions(storage_options={"headers": {"Authorization": "Bearer token"}}),
+        )
+
+    assert calls == [("https", {"headers": {"Authorization": "Bearer token"}})]
