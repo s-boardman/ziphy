@@ -1,0 +1,54 @@
+site_name: ziphy
+site_description: Animate meteorological Zarr, Icechunk, and virtual Zarr datastores into GIFs.
+site_url: https://s-boardman.github.io/ziphy/
+repo_url: https://github.com/s-boardman/ziphy
+repo_name: s-boardman/ziphy
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - tables
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            show_source: false
+            show_root_heading: true
+
+nav:
+  - Home: index.md
+  - CLI Reference: cli.md
+  - Python API: api.md
+  - Implementation Plan: implementation_plan.md

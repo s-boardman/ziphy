@@ -1,0 +1,129 @@
+"""Tests for temporal date-range filtering, realization rules, extra dims, and bbox."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from ziphy.coords import (
+    CoordinateResolutionError,
+    SelectionSpec,
+    filter_time_range,
+    prepare_selection,
+)
+
+
+def test_date_range_filtering_datetime_inclusive_end_day(surface_dataset: xr.Dataset) -> None:
+    # surface_dataset spans 2026-12-01 00:00 .. 2026-12-03 12:00 (12h steps -> 6 frames)
+    idx = filter_time_range(
+        surface_dataset,
+        time_dim="time",
+        start_date="2026-12-02",
+        end_date="2026-12-02",
+    )
+    # Inclusive end-of-day for 2026-12-02 includes 00:00 and 12:00
+    assert idx.tolist() == [2, 3]
+
+
+def test_date_range_filtering_lead_time_duration_and_iso_valid_time(
+    aifs_ensemble_dataset: xr.Dataset,
+) -> None:
+    # Duration bounds on lead_time (0h, 6h, 12h, 18h, 24h)
+    idx_dur = filter_time_range(
+        aifs_ensemble_dataset,
+        time_dim="lead_time",
+        start_date="6h",
+        end_date="18h",
+    )
+    assert idx_dur.tolist() == [1, 2, 3]
+
+    # ISO calendar dates mapped via pinned init_time (2026-12-04T00:00) + lead_time
+    pinned = aifs_ensemble_dataset.isel(init_time=0)
+    idx_iso = filter_time_range(
+        pinned,
+        time_dim="lead_time",
+        start_date="2026-12-04T12:00",
+        end_date="2026-12-05T00:00",
+    )
+    assert idx_iso.tolist() == [2, 3, 4]
+
+
+def test_empty_date_range_raises_with_bounds(surface_dataset: xr.Dataset) -> None:
+    with pytest.raises(CoordinateResolutionError, match="Available bounds"):
+        filter_time_range(
+            surface_dataset,
+            time_dim="time",
+            start_date="2030-01-01",
+            end_date="2030-01-02",
+        )
+
+
+def test_ensemble_single_vs_multi_param_rules(aifs_ensemble_dataset: xr.Dataset) -> None:
+    # Single param -> ensemble_grid with all 6 members
+    arrays, tdim, rdim, mode, labels, _ = prepare_selection(
+        aifs_ensemble_dataset,
+        ["t2m"],
+        SelectionSpec(time_dim="lead_time", isel={"init_time": 0}),
+    )
+    assert mode == "ensemble_grid"
+    assert tdim == "lead_time"
+    assert rdim == "ensemble_member"
+    assert arrays[0].sizes["ensemble_member"] == 6
+    assert len(labels) == 5
+
+    # Multi-param without --realization or --reduce -> clean error
+    with pytest.raises(CoordinateResolutionError, match="realization"):
+        prepare_selection(
+            aifs_ensemble_dataset,
+            ["t2m", "z"],
+            SelectionSpec(
+                time_dim="lead_time",
+                sel={"pressure_level": 500},
+                isel={"init_time": 0},
+            ),
+        )
+
+    # Multi-param with --reduce mean -> multi_param
+    arrays_mean, _, rdim_mean, mode_mean, _, _ = prepare_selection(
+        aifs_ensemble_dataset,
+        ["t2m", "z"],
+        SelectionSpec(
+            time_dim="lead_time",
+            reduce="mean",
+            sel={"pressure_level": 500},
+            isel={"init_time": 0},
+        ),
+    )
+    assert mode_mean == "multi_param"
+    assert rdim_mean is None
+    assert len(arrays_mean) == 2
+
+
+def test_unpinned_extra_dim_raises(aifs_ensemble_dataset: xr.Dataset) -> None:
+    with pytest.raises(CoordinateResolutionError, match="unpinned extra dimension"):
+        prepare_selection(
+            aifs_ensemble_dataset,
+            ["z"],
+            SelectionSpec(time_dim="lead_time"),
+        )
+
+
+def test_bbox_handles_0_to_360_longitudes() -> None:
+    times = pd.date_range("2026-12-01", periods=2, freq="6h")
+    lats = np.linspace(90, -90, 19)  # descending latitude
+    lons = np.linspace(0, 350, 36)   # 0..360 longitude
+    ds = xr.Dataset(
+        {"t2m": (("time", "latitude", "longitude"), np.zeros((2, 19, 36)))},
+        coords={"time": times, "latitude": lats, "longitude": lons},
+    )
+    arrays, *_ = prepare_selection(
+        ds,
+        ["t2m"],
+        SelectionSpec(time_dim="time", bbox=(-20.0, 30.0, 30.0, 60.0)),
+    )
+    lon_out = arrays[0].coords["longitude"].values
+    lat_out = arrays[0].coords["latitude"].values
+    assert lon_out.min() >= -20.0 and lon_out.max() <= 30.0
+    assert lat_out.min() >= 30.0 and lat_out.max() <= 60.0

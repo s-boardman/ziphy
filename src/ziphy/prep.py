@@ -1,0 +1,189 @@
+"""Data preparation: spatial coarsening, color scaling, layout sizing, and inspection."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import xarray as xr
+
+from ziphy.coords import (
+    detect_realization_dim,
+    detect_spatial_dims,
+    detect_time_dims,
+    format_time_labels,
+)
+from ziphy.params import describe_var_metadata
+
+
+@dataclass(frozen=True)
+class VariableSummary:
+    """Metadata summary for one variable in a datastore."""
+
+    name: str
+    dims: tuple[str, ...]
+    shape: tuple[int, ...]
+    dtype: str
+    standard_name: str | None
+    wmo_id: str | None
+    units: str | None
+    grid_mapping: str | None
+
+
+@dataclass(frozen=True)
+class TimeDimSummary:
+    """Temporal axis bounds summary for dataset inspection."""
+
+    name: str
+    size: int
+    start_label: str
+    end_label: str
+
+
+@dataclass(frozen=True)
+class DatasetInspection:
+    """Complete structural summary returned by inspect_datastore."""
+
+    source: str
+    backend: str
+    dims: dict[str, int]
+    time_dims: list[TimeDimSummary]
+    realization_dim: str | None
+    realization_count: int | None
+    variables: list[VariableSummary]
+
+
+def inspect_dataset(ds: xr.Dataset, source_label: str, backend: str) -> DatasetInspection:
+    """Extract temporal bounds, realization dims, and CF/WMO variable summaries."""
+    time_summaries: list[TimeDimSummary] = []
+    for tdim in detect_time_dims(ds):
+        size = ds.sizes[tdim]
+        if size > 0:
+            edge_ds = ds.isel({tdim: [0, size - 1]}) if size > 1 else ds.isel({tdim: [0]})
+            labels = format_time_labels(edge_ds, tdim)
+            start_lbl = labels[0]
+            end_lbl = labels[-1]
+        else:
+            start_lbl = end_lbl = "<empty>"
+        time_summaries.append(
+            TimeDimSummary(name=tdim, size=size, start_label=start_lbl, end_label=end_lbl)
+        )
+
+    var_list = list(ds.data_vars.values())
+    real_dim = detect_realization_dim(ds, var_list) if var_list else None
+    real_count = ds.sizes[real_dim] if real_dim else None
+
+    var_summaries: list[VariableSummary] = []
+    for name, da in ds.data_vars.items():
+        name_str = str(name)
+        meta = describe_var_metadata(ds, name_str)
+        gm = da.attrs.get("grid_mapping")
+        var_summaries.append(
+            VariableSummary(
+                name=name_str,
+                dims=tuple(str(d) for d in da.dims),
+                shape=tuple(int(s) for s in da.shape),
+                dtype=str(da.dtype),
+                standard_name=meta["standard_name"],
+                wmo_id=meta["wmo_id"],
+                units=meta["units"],
+                grid_mapping=str(gm) if gm is not None else None,
+            )
+        )
+
+    return DatasetInspection(
+        source=source_label,
+        backend=backend,
+        dims={str(k): int(v) for k, v in ds.sizes.items()},
+        time_dims=time_summaries,
+        realization_dim=real_dim,
+        realization_count=real_count,
+        variables=var_summaries,
+    )
+
+
+def downsample_spatial(
+    da: xr.DataArray,
+    y_dim: str | None = None,
+    x_dim: str | None = None,
+    coarsen: int | None = None,
+    max_pixels: int = 900,
+) -> xr.DataArray:
+    """Lazily stride spatial axes so grids stay fast and memory-safe."""
+    if y_dim is None or x_dim is None:
+        y_dim, x_dim = detect_spatial_dims(da)
+
+    ny = da.sizes[y_dim]
+    nx = da.sizes[x_dim]
+    if coarsen is not None and coarsen > 1:
+        step_y = coarsen
+        step_x = coarsen
+    else:
+        step_y = max(1, math.ceil(ny / max_pixels))
+        step_x = max(1, math.ceil(nx / max_pixels))
+
+    if step_y == 1 and step_x == 1:
+        return da
+    return da.isel({y_dim: slice(None, None, step_y), x_dim: slice(None, None, step_x)})
+
+
+def compute_color_bounds(
+    da: xr.DataArray,
+    time_dim: str,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    robust: bool = False,
+    sample_frames: int = 8,
+) -> tuple[float, float]:
+    """Compute global (vmin, vmax) across sampled frames to avoid GIF color flickering."""
+    if vmin is not None and vmax is not None:
+        return float(vmin), float(vmax)
+
+    n_time = da.sizes[time_dim]
+    if n_time <= sample_frames:
+        sample = da
+    else:
+        idx = np.linspace(0, n_time - 1, sample_frames, dtype=int)
+        sample = da.isel({time_dim: np.unique(idx)})
+
+    arr = np.asarray(sample.compute().values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return (0.0 if vmin is None else float(vmin), 1.0 if vmax is None else float(vmax))
+
+    if robust:
+        lo, hi = np.percentile(finite, [2.0, 98.0])
+    else:
+        lo, hi = float(np.min(finite)), float(np.max(finite))
+
+    final_lo = float(vmin) if vmin is not None else float(lo)
+    final_hi = float(vmax) if vmax is not None else float(hi)
+    if final_lo == final_hi:
+        final_hi = final_lo + 1.0
+    return final_lo, final_hi
+
+
+def compute_grid_layout(
+    n_panels: int,
+    explicit_layout: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Compute a balanced (nrows, ncols) subplot layout for N panels."""
+    if n_panels < 1:
+        raise ValueError("n_panels must be >= 1.")
+    if explicit_layout is not None:
+        rows, cols = explicit_layout
+        if rows * cols < n_panels:
+            raise ValueError(
+                f"Specified layout {rows}x{cols} only fits {rows * cols} panels, "
+                f"but {n_panels} are required."
+            )
+        return rows, cols
+
+    if n_panels == 1:
+        return 1, 1
+    if n_panels <= 3:
+        return 1, n_panels
+    ncols = math.ceil(math.sqrt(n_panels * 1.25))
+    nrows = math.ceil(n_panels / ncols)
+    return nrows, ncols

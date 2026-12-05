@@ -1,0 +1,83 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ziphy"
+version = "0.1.0"
+description = "Animate meteorological Zarr, Icechunk, and virtual Zarr datastores into GIFs across time, parameters, and ensemble realizations."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Simon Boardman", email = "simonboardman@gmail.com" }]
+requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+dependencies = [
+    "aiohttp>=3.10",
+    "cartopy>=0.24",
+    "cf-xarray>=0.9",
+    "dask>=2024.8",
+    "fsspec>=2024.9",
+    "gcsfs>=2024.9",
+    "h5netcdf>=1.4",
+    "h5py>=3.12",
+    "icechunk>=2.0",
+    "kerchunk>=0.2.7",
+    "matplotlib>=3.9",
+    "netcdf4>=1.7",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pillow>=10.4",
+    "pyproj>=3.7",
+    "rich>=13.9",
+    "s3fs>=2024.9",
+    "shapely>=2.0",
+    "typer>=0.15",
+    "virtualizarr>=2.0",
+    "xarray>=2025.1",
+    "zarr>=3.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/s-boardman/ziphy"
+Documentation = "https://s-boardman.github.io/ziphy/"
+Repository = "https://github.com/s-boardman/ziphy"
+Issues = "https://github.com/s-boardman/ziphy/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "scipy>=1.14",
+]
+docs = [
+    "mkdocs>=1.6",
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.26",
+]
+
+[project.scripts]
+ziphy = "ziphy.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ziphy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
