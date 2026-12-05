@@ -218,6 +218,12 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
     if options.anon and remote_protocol is None:
         reference_fs = ReferenceFileSystem(fo=source, fs={}, asynchronous=True)
         remote_protocol = _infer_kerchunk_remote_protocol(reference_fs)
+        if isinstance(reference_fs.references, dict):
+            references = {
+                "version": 1,
+                "refs": reference_fs.references,
+                "templates": reference_fs.templates,
+            }
 
     remote_opts = _build_remote_options(options, protocol=remote_protocol)
     ref_kwargs: dict[str, Any] = {}

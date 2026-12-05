@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr.storage
+from fsspec.implementations.reference import ReferenceFileSystem
 from ziphy.store import DatastoreOpenError, StoreOptions, open_datastore
 
 
@@ -112,17 +113,59 @@ def test_open_kerchunk_anon_infers_gcs_filesystem(
     gcs_filesystem = fsspec.get_filesystem_class("gs")
     original_init = gcs_filesystem.__init__
     calls: list[dict[str, Any]] = []
+    reference_inputs: list[Any] = []
+    original_reference_init = ReferenceFileSystem.__init__
 
     def recording_init(self: Any, *args: Any, **kwargs: Any) -> None:
         calls.append(kwargs)
         original_init(self, *args, **kwargs)
 
+    def recording_reference_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        reference_inputs.append(kwargs["fo"])
+        original_reference_init(self, *args, **kwargs)
+
     monkeypatch.setattr(gcs_filesystem, "__init__", recording_init)
+    monkeypatch.setattr(ReferenceFileSystem, "__init__", recording_reference_init)
 
     opened = open_datastore(source, StoreOptions(anon=True))
 
     assert opened.backend == "kerchunk"
     assert any(options.get("token") == "anon" and "anon" not in options for options in calls)
+    assert isinstance(reference_inputs[0], str)
+    assert isinstance(reference_inputs[1], dict)
+
+
+def test_open_kerchunk_anon_preserves_s3_templates(
+    kerchunk_json_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refs = json.loads(kerchunk_json_path.read_text())
+    refs["templates"] = {"chunk": "s3://example-bucket/source.nc"}
+    coordinate_names = {"latitude", "longitude", "time"}
+    for key, ref in refs["refs"].items():
+        if isinstance(ref, list):
+            if key.split("/", 1)[0] in coordinate_names:
+                ref[0] = Path(ref[0]).as_uri()
+            else:
+                ref[0] = "{{chunk}}"
+    source = tmp_path / "s3_template_refs.json"
+    source.write_text(json.dumps(refs))
+
+    s3_filesystem = fsspec.get_filesystem_class("s3")
+    original_init = s3_filesystem.__init__
+    calls: list[dict[str, Any]] = []
+
+    def recording_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        calls.append(kwargs)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(s3_filesystem, "__init__", recording_init)
+
+    opened = open_datastore(source, StoreOptions(anon=True))
+
+    assert opened.backend == "kerchunk"
+    assert any(options.get("anon") is True for options in calls)
 
 
 def test_open_kerchunk_gcs_remote_protocol_anon_uses_token(
