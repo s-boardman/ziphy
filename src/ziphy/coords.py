@@ -93,9 +93,7 @@ def parse_isel_items(items: list[str] | None) -> dict[str, int]:
         try:
             parsed[key.strip()] = int(raw_idx.strip())
         except ValueError as exc:
-            raise CoordinateResolutionError(
-                f"Invalid integer index in --isel '{item}'."
-            ) from exc
+            raise CoordinateResolutionError(f"Invalid integer index in --isel '{item}'.") from exc
     return parsed
 
 
@@ -263,9 +261,7 @@ def _filter_datetime_values(
     if is_cftime:
         start_bound = _to_cftime_like(_to_timestamp(start_date), sample) if start_date else None
         end_bound = (
-            _to_cftime_like(_to_timestamp(end_date, end_of_day=True), sample)
-            if end_date
-            else None
+            _to_cftime_like(_to_timestamp(end_date, end_of_day=True), sample) if end_date else None
         )
         mask = np.ones(len(values), dtype=bool)
         if start_bound is not None:
@@ -399,7 +395,7 @@ def _format_timedelta(td: pd.Timedelta) -> str:
 
 
 def _format_datetime_val(val: Any) -> str:
-    if isinstance(val, (np.datetime64, pd.Timestamp)):
+    if isinstance(val, np.datetime64 | pd.Timestamp):
         ts = pd.Timestamp(val)
         return ts.strftime("%Y-%m-%d %H:%MZ")
     if hasattr(val, "strftime"):
@@ -530,9 +526,7 @@ def prepare_selection(
 
     # Resolve realization/ensemble dimension
     realization_dim = (
-        spec.realization_dim
-        if spec.realization_dim
-        else detect_realization_dim(ds_timed, arrays)
+        spec.realization_dim if spec.realization_dim else detect_realization_dim(ds_timed, arrays)
     )
     if spec.realization_dim and any(spec.realization_dim not in a.dims for a in arrays):
         raise CoordinateResolutionError(
@@ -542,13 +536,10 @@ def prepare_selection(
     mode: PlotMode = "multi_param"
     if realization_dim is not None:
         if spec.realization is not None and spec.reduce is not None:
-            raise CoordinateResolutionError(
-                "Specify either --realization or --reduce, not both."
-            )
+            raise CoordinateResolutionError("Specify either --realization or --reduce, not both.")
         if spec.realization is not None:
             arrays = [
-                _select_realization_member(a, realization_dim, spec.realization)
-                for a in arrays
+                _select_realization_member(a, realization_dim, spec.realization) for a in arrays
             ]
             realization_dim = None
         elif spec.reduce is not None:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import xarray as xr
-
 from ziphy.params import ParameterResolutionError, resolve_param, resolve_params
 
 
@@ -43,6 +42,26 @@ def test_resolve_ambiguous_cf_name_raises() -> None:
     )
     with pytest.raises(ParameterResolutionError, match="multiple variables"):
         resolve_param(ds, "air_temperature")
+
+
+def test_resolve_wmo_id_disambiguates_via_short_name_attr() -> None:
+    ds = xr.Dataset(
+        {
+            "temperature_2m": (
+                ("time", "lat", "lon"),
+                np.zeros((2, 3, 3)),
+                {"standard_name": "air_temperature", "short_name": "2t"},
+            ),
+            "temperature_850hpa": (
+                ("time", "lat", "lon"),
+                np.zeros((2, 3, 3)),
+                {"standard_name": "air_temperature", "short_name": "t"},
+            ),
+        }
+    )
+    assert resolve_param(ds, "167").var_name == "temperature_2m"
+    assert resolve_param(ds, "130").var_name == "temperature_850hpa"
+    assert resolve_param(ds, "2t").var_name == "temperature_2m"
 
 
 def test_resolve_params_rejects_duplicate_resolved_var(surface_dataset: xr.Dataset) -> None:

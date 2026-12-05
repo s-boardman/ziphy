@@ -24,6 +24,7 @@ _CF_NAME_ATTRS = (
     "GRIB_cfName",
     "GRIB_cfVarName",
     "GRIB_shortName",
+    "short_name",
     "long_name",
 )
 
@@ -64,7 +65,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         param_ids=("167",),
         triplets=("0-0-0",),
         standard_names=("air_temperature",),
-        short_names=("t2m", "2t", "tas", "temp_2m", "t_2m", "tmp2m"),
+        short_names=("t2m", "2t", "tas", "temp_2m", "t_2m", "tmp2m", "temperature_2m"),
         display_name="2m Air Temperature",
         default_cmap="RdYlBu_r",
     ),
@@ -104,7 +105,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         param_ids=("165",),
         triplets=("0-2-2",),
         standard_names=("eastward_wind",),
-        short_names=("u10", "10u", "uas", "u_10m", "ugrd10m"),
+        short_names=("u10", "10u", "uas", "u_10m", "ugrd10m", "wind_u_10m"),
         display_name="10m Eastward Wind",
         default_cmap="RdBu_r",
     ),
@@ -112,8 +113,24 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         param_ids=("166",),
         triplets=("0-2-3",),
         standard_names=("northward_wind",),
-        short_names=("v10", "10v", "vas", "v_10m", "vgrd10m"),
+        short_names=("v10", "10v", "vas", "v_10m", "vgrd10m", "wind_v_10m"),
         display_name="10m Northward Wind",
+        default_cmap="RdBu_r",
+    ),
+    MeteoParamEntry(
+        param_ids=("228246",),
+        triplets=("0-2-2",),
+        standard_names=("eastward_wind",),
+        short_names=("100u", "u100", "wind_u_100m"),
+        display_name="100m Eastward Wind",
+        default_cmap="RdBu_r",
+    ),
+    MeteoParamEntry(
+        param_ids=("228247",),
+        triplets=("0-2-3",),
+        standard_names=("northward_wind",),
+        short_names=("100v", "v100", "wind_v_100m"),
+        display_name="100m Northward Wind",
         default_cmap="RdBu_r",
     ),
     MeteoParamEntry(
@@ -303,13 +320,15 @@ def _extract_var_wmo_id(da: xr.DataArray) -> str | None:
 def _infer_registry_entry(da: xr.DataArray, var_name: str) -> MeteoParamEntry | None:
     wmo_id = _extract_var_wmo_id(da)
     std_name = str(da.attrs.get("standard_name", "")).strip().lower()
+    short_attr = str(da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))).strip().lower()
     var_lower = var_name.lower()
 
     for entry in METEO_PARAM_REGISTRY:
         if wmo_id and wmo_id in entry.param_ids:
             return entry
     for entry in METEO_PARAM_REGISTRY:
-        if var_lower in {s.lower() for s in entry.short_names}:
+        short_set = {s.lower() for s in entry.short_names}
+        if var_lower in short_set or (short_attr and short_attr in short_set):
             return entry
     if std_name:
         for entry in METEO_PARAM_REGISTRY:
@@ -327,8 +346,10 @@ def describe_var_metadata(ds: xr.Dataset, var_name: str) -> dict[str, str | None
         standard_name = entry.standard_names[0]
     wmo_id = _extract_var_wmo_id(da)
     if wmo_id is None and entry:
-        wmo_id = entry.param_ids[0] if entry.param_ids else (
-            entry.triplets[0] if entry.triplets else None
+        wmo_id = (
+            entry.param_ids[0]
+            if entry.param_ids
+            else (entry.triplets[0] if entry.triplets else None)
         )
     units = da.attrs.get("units") or da.attrs.get("GRIB_units")
     display_name = (
@@ -388,9 +409,7 @@ def _match_by_dataset_attrs(ds: xr.Dataset, query: str) -> tuple[list[str], str]
             return [str(m) for m in matches], "wmo_id attribute"
 
     if triplet is not None:
-        matches = [
-            name for name, da in ds.data_vars.items() if _extract_var_triplet(da) == triplet
-        ]
+        matches = [name for name, da in ds.data_vars.items() if _extract_var_triplet(da) == triplet]
         if matches:
             return [str(m) for m in matches], "wmo_triplet attribute"
 
@@ -436,12 +455,16 @@ def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
     if not matching_entries:
         return []
 
-    candidate_vars: list[str] = []
+    specific_matches: list[str] = []
+    std_matches: list[str] = []
     for var_name, da in ds.data_vars.items():
         var_str = str(var_name)
         var_lower = var_str.lower()
         var_wmo = _extract_var_wmo_id(da)
         var_triplet = _extract_var_triplet(da)
+        var_short = (
+            str(da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))).strip().lower()
+        )
         var_std = str(da.attrs.get("standard_name", "")).strip().lower()
 
         for entry in matching_entries:
@@ -449,14 +472,16 @@ def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
             std_set = {s.lower() for s in entry.standard_names}
             if (
                 var_lower in short_set
+                or (var_short and var_short in short_set)
                 or (var_wmo is not None and var_wmo in entry.param_ids)
                 or (var_triplet is not None and var_triplet in entry.triplets)
-                or (var_std and var_std in std_set)
             ):
-                if var_str not in candidate_vars:
-                    candidate_vars.append(var_str)
+                if var_str not in specific_matches:
+                    specific_matches.append(var_str)
                 break
-    return candidate_vars
+            if var_std in std_set and var_str not in std_matches:
+                std_matches.append(var_str)
+    return specific_matches if specific_matches else std_matches
 
 
 def resolve_param(ds: xr.Dataset, query: str) -> ResolvedParam:

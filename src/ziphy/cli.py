@@ -167,9 +167,9 @@ def render_cmd(
             ),
         ),
     ],
-    output: Annotated[
-        Path, typer.Option("--output", "-o", help="Output GIF path.")
-    ] = Path("output.gif"),
+    output: Annotated[Path, typer.Option("--output", "-o", help="Output GIF path.")] = Path(
+        "output.gif"
+    ),
     time_dim: Annotated[
         str | None, typer.Option("--time-dim", "-t", help="Temporal dimension to animate over.")
     ] = None,
