@@ -10,3 +10,4 @@ build/
 site/
 *.gif
 .DS_Store
+.qwen/
