@@ -222,7 +222,6 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
             references = {
                 "version": 1,
                 "refs": reference_fs.references,
-                "templates": reference_fs.templates,
             }
 
     remote_opts = _build_remote_options(options, protocol=remote_protocol)
