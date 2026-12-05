@@ -135,6 +135,48 @@ def test_open_kerchunk_anon_infers_gcs_filesystem(
     assert isinstance(reference_inputs[1], dict)
 
 
+def test_open_kerchunk_anon_uses_source_protocol_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, Any] = {}
+
+    class _ReferenceFS:
+        def __init__(
+            self,
+            *,
+            fo: str,
+            fs: dict[str, Any],
+            asynchronous: bool,
+            target_options: dict[str, Any] | None,
+        ) -> None:
+            calls["preload_target_options"] = target_options
+            self.templates: dict[str, str] = {}
+            self.references = {"data/0": ["gs://example-bucket/data", 0, 4]}
+
+    def fake_open_dataset(
+        source: Any,
+        *,
+        engine: str,
+        storage_options: dict[str, Any] | None = None,
+        open_dataset_options: dict[str, Any] | None = None,
+    ) -> xr.Dataset:
+        calls["storage_options"] = storage_options
+        return xr.Dataset({"x": (("t",), np.array([1.0]))}, coords={"t": [0]})
+
+    monkeypatch.setattr("ziphy.store.ReferenceFileSystem", _ReferenceFS)
+    monkeypatch.setattr("ziphy.store.xr.open_dataset", fake_open_dataset)
+
+    opened = open_datastore(
+        "s3://public-bucket/refs.json",
+        StoreOptions(anon=True),
+    )
+
+    assert opened.backend == "kerchunk"
+    assert calls["preload_target_options"] == {"anon": True}
+    assert calls["storage_options"]["target_options"] == {"anon": True}
+    assert calls["storage_options"]["remote_options"] == {"token": "anon"}
+
+
 def test_open_kerchunk_anon_preserves_s3_templates(
     kerchunk_json_path: Path,
     tmp_path: Path,

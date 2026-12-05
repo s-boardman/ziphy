@@ -185,7 +185,7 @@ def _build_remote_options(options: StoreOptions, *, protocol: str | None = None)
     if not options.anon:
         return remote_opts
 
-    scheme = (options.remote_protocol or protocol or "").lower()
+    scheme = (protocol or options.remote_protocol or "").lower()
     if scheme in {"gs", "gcs"}:
         remote_opts.setdefault("token", "anon")
         remote_opts.pop("anon", None)
@@ -217,9 +217,20 @@ def _kerchunk_remote_protocols(refs: ReferenceFileSystem) -> list[str]:
 
 def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
     remote_protocol = options.remote_protocol
+    source_protocol = urlparse(source).scheme.lower()
+    target_options = (
+        _build_remote_options(options, protocol=source_protocol)
+        if options.anon and source_protocol
+        else {}
+    )
     references: Any = source
     if options.anon and remote_protocol is None:
-        reference_fs = ReferenceFileSystem(fo=source, fs={}, asynchronous=True)
+        reference_fs = ReferenceFileSystem(
+            fo=source,
+            fs={},
+            asynchronous=True,
+            target_options=target_options or None,
+        )
         remote_protocols = _kerchunk_remote_protocols(reference_fs)
         if remote_protocols:
             remote_protocol = remote_protocols[0]
@@ -239,6 +250,8 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
         ref_kwargs["remote_protocol"] = options.remote_protocol
     if remote_opts:
         ref_kwargs["remote_options"] = remote_opts
+    if target_options:
+        ref_kwargs["target_options"] = target_options
     if source.lower().rstrip("/").endswith((".parq", ".parquet")) or (
         not _is_remote_url(source) and Path(source).is_dir()
     ):
