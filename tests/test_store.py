@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 from typing import Any
 
+import fsspec
 import numpy as np
 import pytest
 import xarray as xr
@@ -88,33 +91,38 @@ def test_open_gcs_zarr_anon_uses_token(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "anon" not in calls["kwargs"]
 
 
-def test_open_kerchunk_anon_defaults_to_anon_flag_without_remote_protocol(
+def test_open_kerchunk_anon_infers_gcs_filesystem(
+    kerchunk_json_path: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: dict[str, Any] = {}
+    refs = json.loads(kerchunk_json_path.read_text())
+    coordinate_names = {"latitude", "longitude", "time"}
+    for key, ref in refs["refs"].items():
+        if isinstance(ref, list):
+            if key.split("/", 1)[0] in coordinate_names:
+                path, offset, length = ref
+                chunk = Path(path).read_bytes()[offset : offset + length]
+                refs["refs"][key] = f"base64:{base64.b64encode(chunk).decode('ascii')}"
+            else:
+                ref[0] = "gs://example-bucket/source.nc"
+    source = tmp_path / "gcs_refs.json"
+    source.write_text(json.dumps(refs))
 
-    def fake_open_dataset(
-        source: str,
-        *,
-        engine: str,
-        storage_options: dict[str, Any] | None = None,
-        open_dataset_options: dict[str, Any] | None = None,
-    ) -> xr.Dataset:
-        calls["source"] = source
-        calls["engine"] = engine
-        calls["storage_options"] = storage_options
-        calls["open_dataset_options"] = open_dataset_options
-        return xr.Dataset({"x": (("t",), np.array([1.0]))}, coords={"t": [0]})
+    gcs_filesystem = fsspec.get_filesystem_class("gs")
+    original_init = gcs_filesystem.__init__
+    calls: list[dict[str, Any]] = []
 
-    monkeypatch.setattr("ziphy.store.xr.open_dataset", fake_open_dataset)
+    def recording_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        calls.append(kwargs)
+        original_init(self, *args, **kwargs)
 
-    opened = open_datastore("gs://example-bucket/refs.json", StoreOptions(anon=True))
+    monkeypatch.setattr(gcs_filesystem, "__init__", recording_init)
+
+    opened = open_datastore(source, StoreOptions(anon=True))
+
     assert opened.backend == "kerchunk"
-    assert calls["engine"] == "kerchunk"
-    assert calls["storage_options"] is not None
-    remote_options = calls["storage_options"]["remote_options"]
-    assert remote_options["anon"] is True
-    assert "token" not in remote_options
+    assert any(options.get("token") == "anon" and "anon" not in options for options in calls)
 
 
 def test_open_kerchunk_gcs_remote_protocol_anon_uses_token(

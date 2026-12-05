@@ -180,12 +180,12 @@ def _open_icechunk(source: str, options: StoreOptions) -> OpenedDatastore:
     )
 
 
-def _build_remote_options(options: StoreOptions) -> dict[str, Any]:
+def _build_remote_options(options: StoreOptions, *, protocol: str | None = None) -> dict[str, Any]:
     remote_opts = dict(options.storage_options or {})
     if not options.anon:
         return remote_opts
 
-    scheme = (options.remote_protocol or "").lower()
+    scheme = (options.remote_protocol or protocol or "").lower()
     if scheme in {"gs", "gcs"}:
         remote_opts.setdefault("token", "anon")
         remote_opts.pop("anon", None)
@@ -194,8 +194,33 @@ def _build_remote_options(options: StoreOptions) -> dict[str, Any]:
     return remote_opts
 
 
+def _infer_kerchunk_remote_protocol(refs: ReferenceFileSystem) -> str | None:
+    for ref in refs.templates.values():
+        if callable(ref):
+            ref = ref()
+        protocol, _ = fsspec.core.split_protocol(ref)
+        if protocol and protocol.lower() != "file":
+            return protocol
+
+    for ref in refs.references.values():
+        if callable(ref):
+            ref = ref()
+        if isinstance(ref, list) and ref[0]:
+            protocol, _ = fsspec.core.split_protocol(ref[0])
+            if protocol and protocol.lower() != "file":
+                return protocol
+    return None
+
+
 def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
-    remote_opts = _build_remote_options(options)
+    remote_protocol = options.remote_protocol
+    references: Any = source
+    if options.anon and remote_protocol is None:
+        reference_fs = ReferenceFileSystem(fo=source, fs={}, asynchronous=True)
+        remote_protocol = _infer_kerchunk_remote_protocol(reference_fs)
+        references = reference_fs.references
+
+    remote_opts = _build_remote_options(options, protocol=remote_protocol)
     ref_kwargs: dict[str, Any] = {}
     if options.remote_protocol:
         ref_kwargs["remote_protocol"] = options.remote_protocol
@@ -208,7 +233,7 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
 
     try:
         ds = xr.open_dataset(
-            source,
+            references,
             engine="kerchunk",
             storage_options=ref_kwargs or None,
             open_dataset_options={"group": options.group} if options.group else None,
@@ -218,7 +243,7 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
         # Fallback for Zarr v3 FsspecStore with ReferenceFileSystem
         target_proto = urlparse(source).scheme or "file"
         fs = ReferenceFileSystem(
-            fo=source,
+            fo=references,
             target_protocol=target_proto,
             asynchronous=True,
             **ref_kwargs,
