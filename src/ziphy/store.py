@@ -194,22 +194,25 @@ def _build_remote_options(options: StoreOptions, *, protocol: str | None = None)
     return remote_opts
 
 
-def _infer_kerchunk_remote_protocol(refs: ReferenceFileSystem) -> str | None:
-    for ref in refs.templates.values():
+def _kerchunk_remote_protocols(refs: ReferenceFileSystem) -> list[str]:
+    protocols: list[str] = []
+
+    def add_protocol(ref: Any) -> None:
         if callable(ref):
             ref = ref()
         protocol, _ = fsspec.core.split_protocol(ref)
-        if protocol and protocol.lower() != "file":
-            return protocol
+        if protocol and protocol.lower() != "file" and protocol not in protocols:
+            protocols.append(protocol)
+
+    for ref in refs.templates.values():
+        add_protocol(ref)
 
     for ref in refs.references.values():
         if callable(ref):
             ref = ref()
         if isinstance(ref, list) and ref[0]:
-            protocol, _ = fsspec.core.split_protocol(ref[0])
-            if protocol and protocol.lower() != "file":
-                return protocol
-    return None
+            add_protocol(ref[0])
+    return protocols
 
 
 def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
@@ -217,11 +220,17 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
     references: Any = source
     if options.anon and remote_protocol is None:
         reference_fs = ReferenceFileSystem(fo=source, fs={}, asynchronous=True)
-        remote_protocol = _infer_kerchunk_remote_protocol(reference_fs)
+        remote_protocols = _kerchunk_remote_protocols(reference_fs)
+        if remote_protocols:
+            remote_protocol = remote_protocols[0]
         if isinstance(reference_fs.references, dict):
             references = {
                 "version": 1,
                 "refs": reference_fs.references,
+                "templates": {
+                    f"__ziphy_protocol_{index}": f"{protocol}://"
+                    for index, protocol in enumerate(remote_protocols)
+                },
             }
 
     remote_opts = _build_remote_options(options, protocol=remote_protocol)

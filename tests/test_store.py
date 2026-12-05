@@ -141,7 +141,10 @@ def test_open_kerchunk_anon_preserves_s3_templates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     refs = json.loads(kerchunk_json_path.read_text())
-    refs["templates"] = {"chunk": "s3://example-bucket/source.nc"}
+    refs["templates"] = {
+        "chunk": "s3://example-bucket/source.nc",
+        "jinja_chunk": "s3://{{bucket}}/source.nc",
+    }
     coordinate_names = {"latitude", "longitude", "time"}
     for key, ref in refs["refs"].items():
         if isinstance(ref, list):
