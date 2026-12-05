@@ -49,6 +49,7 @@ plugins:
 
 nav:
   - Home: index.md
+  - Use Cases: use-cases.md
   - CLI Reference: cli.md
   - Python API: api.md
   - Implementation Plan: implementation_plan.md
