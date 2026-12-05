@@ -6,7 +6,7 @@ Example `ziphy` workflows for common public cloud datasets.
 
 ### 1) Inspect the store first
 
-Use this to confirm which variables, temporal dimensions, and auxiliary dimensions are present before you try to render. It helps you pick valid `-p` values and decide whether you need selectors like `--sel pressure_level=...`.
+Use this to confirm which variables, temporal dimensions, and auxiliary dimensions are present before you try to render. It helps you pick valid `-p` values and decide whether you need selectors like `--sel level=...`.
 
 ```bash
 uv run ziphy inspect gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3 --anon
@@ -41,21 +41,19 @@ uv run ziphy render gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1
   -t time \
   --start-date 2026-01-01T00:00 \
   --end-date 2026-01-01T12:00 \
-  --sel pressure_level=850 \
+  --sel level=850 \
   --layout 2x2 \
   -o era5_850hpa_temp_wind.gif
 ```
 
-## Dynamical Zarr datasets (`*.dynamical.org`)
-
-Use the dataset URLs from the Dynamical catalog, then run `inspect` before rendering.
+## Dynamical datasets via STAC + Icechunk
 
 ### 1) Inspect a Dynamical dataset
 
 Run this first to discover the actual ensemble coordinate name (for example `realization`, `number`, or `ensemble_member`), temporal axes (`lead_time`, `init_time`), and the parameter identifiers available in that specific dataset.
 
 ```bash
-uv run ziphy inspect https://data.dynamical.org/noaa/gefs/forecast-35-day/latest.zarr
+uv run ziphy inspect https://dynamical-noaa-gefs.s3.us-west-2.amazonaws.com/noaa-gefs-forecast-35-day/v0.2.0.icechunk --format icechunk
 ```
 
 ### 2) Render one realization from an ensemble forecast
@@ -63,7 +61,8 @@ uv run ziphy inspect https://data.dynamical.org/noaa/gefs/forecast-35-day/latest
 This targets a single member (`--realization 0`) to produce a quick, lightweight forecast animation. Pinning `init_time` to the latest cycle with `--isel init_time=-1` makes the lead-time range (`0h` to `48h`) unambiguous.
 
 ```bash
-uv run ziphy render https://data.dynamical.org/noaa/gefs/forecast-35-day/latest.zarr \
+uv run ziphy render https://dynamical-noaa-gefs.s3.us-west-2.amazonaws.com/noaa-gefs-forecast-35-day/v0.2.0.icechunk \
+  --format icechunk \
   -p 167 \
   -t lead_time \
   --isel init_time=-1 \
@@ -78,7 +77,8 @@ uv run ziphy render https://data.dynamical.org/noaa/gefs/forecast-35-day/latest.
 This generates an ensemble grid animation for one parameter while capping the number of members (`--max-realizations 12`) to keep runtime and output size manageable. It’s useful for quickly assessing spread and member-to-member variability.
 
 ```bash
-uv run ziphy render https://data.dynamical.org/noaa/gefs/forecast-35-day/latest.zarr \
+uv run ziphy render https://dynamical-noaa-gefs.s3.us-west-2.amazonaws.com/noaa-gefs-forecast-35-day/v0.2.0.icechunk \
+  --format icechunk \
   -p 167 \
   -t lead_time \
   --isel init_time=-1 \
