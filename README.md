@@ -62,7 +62,7 @@ uv run ziphy render /path/to/surface.zarr \
 ## Development & Releases
 
 ```bash
-uv run ruff check src tests
+uv run pre-commit run --all-files
 uv run pytest -v
 uv run mkdocs build --strict
 ```

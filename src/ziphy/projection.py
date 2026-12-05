@@ -93,7 +93,7 @@ def _build_data_crs(
 
     if gm_name == "lambert_conformal_conic":
         std_parallels = attrs.get("standard_parallel", (33.0, 45.0))
-        if isinstance(std_parallels, (int, float)):
+        if isinstance(std_parallels, int | float):
             std_parallels = (float(std_parallels),)
         else:
             std_parallels = tuple(float(p) for p in std_parallels)
