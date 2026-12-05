@@ -180,15 +180,22 @@ def _open_icechunk(source: str, options: StoreOptions) -> OpenedDatastore:
     )
 
 
-def _build_remote_options(options: StoreOptions) -> dict[str, Any]:
+def _build_remote_options(options: StoreOptions, *, default_scheme: str = "") -> dict[str, Any]:
     remote_opts = dict(options.storage_options or {})
-    if options.anon and "anon" not in remote_opts:
+    if not options.anon:
+        return remote_opts
+
+    scheme = (options.remote_protocol or default_scheme).lower()
+    if scheme in {"gs", "gcs"}:
+        remote_opts.setdefault("token", "anon")
+        remote_opts.pop("anon", None)
+    elif "anon" not in remote_opts:
         remote_opts["anon"] = True
     return remote_opts
 
 
 def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
-    remote_opts = _build_remote_options(options)
+    remote_opts = _build_remote_options(options, default_scheme=urlparse(source).scheme)
     ref_kwargs: dict[str, Any] = {}
     if options.remote_protocol:
         ref_kwargs["remote_protocol"] = options.remote_protocol
@@ -228,8 +235,11 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
 def _open_zarr(source: str, options: StoreOptions) -> OpenedDatastore:
     storage_opts = dict(options.storage_options or {})
     scheme = urlparse(source).scheme.lower()
-    if options.anon and scheme in {"s3", "gs", "gcs"} and "anon" not in storage_opts:
+    if options.anon and scheme == "s3" and "anon" not in storage_opts:
         storage_opts["anon"] = True
+    if options.anon and scheme in {"gs", "gcs"}:
+        storage_opts.setdefault("token", "anon")
+        storage_opts.pop("anon", None)
 
     open_target: Any = source
     if scheme in {"s3", "gs", "gcs", "http", "https"} or storage_opts:
@@ -258,6 +268,18 @@ def _open_zarr(source: str, options: StoreOptions) -> OpenedDatastore:
             return OpenedDatastore(dataset=ds, backend="zarr", source_label=source)
         except Exception as exc:
             last_exc = exc
+    no_group_found = "No group found" in str(last_exc)
+    if scheme in {"http", "https"} and no_group_found:
+        http_fs = fsspec.filesystem(scheme)
+        has_zarr_root = any(
+            http_fs.exists(f"{source.rstrip('/')}/{marker}")
+            for marker in ("zarr.json", ".zgroup", ".zmetadata")
+        )
+        if not has_zarr_root:
+            raise DatastoreOpenError(
+                f"Failed to open Zarr store '{source}': no Zarr metadata found at URL. "
+                "Check the dataset URL (for example `.../latest.zarr`) or provide `--group`."
+            ) from last_exc
     raise DatastoreOpenError(f"Failed to open Zarr store '{source}': {last_exc}") from last_exc
 
 
