@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 
 import cf_xarray  # noqa: F401 - registers .cf accessor on xarray objects
+import numpy as np
 import xarray as xr
 
 _TRIPLET_RE = re.compile(r"^\s*(\d+)\s*[-.:]\s*(\d+)\s*[-.:]\s*(\d+)\s*$")
@@ -309,11 +310,18 @@ def _extract_var_triplet(da: xr.DataArray) -> str | None:
     return None
 
 
+def _id_text(val: object) -> str:
+    """Text form of an ID attribute; whole-number floats (167.0) become "167"."""
+    if isinstance(val, float | np.floating) and float(val).is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
 def _extract_var_wmo_id(da: xr.DataArray) -> str | None:
     for key in _WMO_ID_ATTRS:
         val = da.attrs.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
+        if val is not None and _id_text(val):
+            return _id_text(val)
     return _extract_var_triplet(da)
 
 
@@ -408,7 +416,7 @@ def _match_by_dataset_attrs(ds: xr.Dataset, query: str) -> tuple[list[str], str]
         matches = [
             name
             for name, da in ds.data_vars.items()
-            if any(str(da.attrs.get(k, "")).strip() == q_stripped for k in _WMO_ID_ATTRS)
+            if any(_id_text(da.attrs.get(k, "")) == q_stripped for k in _WMO_ID_ATTRS)
         ]
         if matches:
             return [str(m) for m in matches], "wmo_id attribute"

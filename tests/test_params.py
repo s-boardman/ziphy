@@ -113,3 +113,18 @@ def test_wmo_id_matched_only_by_cf_name_is_flagged() -> None:
     resolved = resolve_param(_pressure_level_dataset(), "167")
     assert resolved.var_name == "temperature"
     assert "level not verified" in resolved.match_reason
+
+
+def test_float_wmo_id_attribute_matches_integer_query() -> None:
+    """IDs written as floats (e.g. GRIB_paramId=167.0 after a NetCDF round trip) must match."""
+    import numpy as np
+    from ziphy.params import describe_var_metadata
+
+    ds = xr.Dataset(
+        {
+            "a": (("y", "x"), np.zeros((2, 2)), {"GRIB_paramId": np.float64(167.0)}),
+            "b": (("y", "x"), np.zeros((2, 2)), {"GRIB_paramId": np.float64(151.0)}),
+        }
+    )
+    assert resolve_param(ds, "167").var_name == "a"
+    assert describe_var_metadata(ds, "a")["wmo_id"] == "167"
