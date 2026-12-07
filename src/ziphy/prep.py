@@ -147,6 +147,7 @@ def compute_color_bounds(
     vmax: float | None = None,
     robust: bool = False,
     sample_frames: int = 8,
+    center_zero: bool = False,
 ) -> tuple[float, float]:
     """Compute global (vmin, vmax) across sampled frames to avoid GIF color flickering."""
     if vmin is not None and vmax is not None:
@@ -188,6 +189,10 @@ def compute_color_bounds(
         )
     if final_lo == final_hi:
         final_hi = final_lo + 1.0
+    if center_zero and vmin is None and vmax is None and final_lo < 0.0 < final_hi:
+        # Diverging colourmap on signed data: put the neutral colour at zero.
+        half_range = max(-final_lo, final_hi)
+        return -half_range, half_range
     return final_lo, final_hi
 
 

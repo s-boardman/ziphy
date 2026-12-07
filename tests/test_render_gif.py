@@ -522,3 +522,73 @@ def test_ensemble_grid_reads_each_chunk_once_per_frame(tmp_path: Path, monkeypat
     # Each of the 4 time chunks holds all 6 members. Colour range: 4 decodes; frames: 4.
     # Reading members one by one decodes each chunk 6 times per frame (4 + 6 + 3 x 6 = 28).
     assert len(decodes) == 2 * n_t
+
+
+def test_color_bounds_centred_on_zero_for_signed_data() -> None:
+    import numpy as np
+    from ziphy.prep import compute_color_bounds
+
+    signed = xr.DataArray(np.array([[-2.0, 5.0]]), dims=("time", "x"))
+    positive = xr.DataArray(np.array([[1.0, 5.0]]), dims=("time", "x"))
+    assert compute_color_bounds(signed, "time", center_zero=True) == (-5.0, 5.0)
+    assert compute_color_bounds(positive, "time", center_zero=True) == (1.0, 5.0)
+    assert compute_color_bounds(signed, "time") == (-2.0, 5.0)
+
+
+def test_explicit_colourmap_keeps_data_range(tmp_path: Path, monkeypatch) -> None:
+    """Centring is part of the default; an explicit --cmap keeps the plain data range."""
+    import numpy as np
+    import pandas as pd
+    import ziphy.render as render_mod
+
+    ds = xr.Dataset(
+        {"u10": (("time", "lat", "lon"), np.linspace(-2.0, 5.0, 2 * 3 * 4).reshape(2, 3, 4))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "lat": [0.0, 1.0, 2.0],
+            "lon": [0.0, 1.0, 2.0, 3.0],
+        },
+    )
+    clims = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        clims.append(fig.axes[0].collections[0].get_clim())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        ds,
+        RenderConfig(
+            params=["u10"], output=tmp_path / "u.gif", projection="none", dpi=40, cmap="RdBu_r"
+        ),
+    )
+    assert clims[0] == (-2.0, 5.0)
+
+
+def test_diverging_default_colourmap_is_centred_on_zero(tmp_path: Path, monkeypatch) -> None:
+    """u-wind defaults to RdBu_r; white must mean calm, so the auto range is symmetric."""
+    import numpy as np
+    import pandas as pd
+    import ziphy.render as render_mod
+
+    ds = xr.Dataset(
+        {"u10": (("time", "lat", "lon"), np.linspace(-2.0, 5.0, 2 * 3 * 4).reshape(2, 3, 4))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "lat": [0.0, 1.0, 2.0],
+            "lon": [0.0, 1.0, 2.0, 3.0],
+        },
+    )
+    clims = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        clims.append(fig.axes[0].collections[0].get_clim())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        ds, RenderConfig(params=["u10"], output=tmp_path / "u.gif", projection="none", dpi=40)
+    )
+    assert clims[0] == (-5.0, 5.0)

@@ -104,6 +104,26 @@ class _PanelArtist:
     zorder: int = 1
 
 
+_DIVERGING_CMAPS = {
+    "RdBu",
+    "coolwarm",
+    "bwr",
+    "seismic",
+    "BrBG",
+    "PuOr",
+    "PRGn",
+    "PiYG",
+    "RdGy",
+    "RdYlBu",
+    "RdYlGn",
+    "Spectral",
+}
+
+
+def _is_diverging(cmap: str) -> bool:
+    return cmap.removesuffix("_r") in _DIVERGING_CMAPS
+
+
 def _extract_2d_values(da_frame: xr.DataArray, y_dim: str, x_dim: str) -> np.ndarray:
     ordered = da_frame.transpose(y_dim, x_dim)
     return np.asarray(ordered.compute().values, dtype=np.float32)
@@ -246,6 +266,7 @@ def _build_ensemble_figure(
         vmin=config.vmin,
         vmax=config.vmax,
         robust=config.robust,
+        center_zero=config.cmap is None and _is_diverging(cmap),
     )
     x_vals, y_vals = _extract_xy_coords(da, y_dim, x_dim, proj_spec.coord_scale)
 
@@ -324,17 +345,18 @@ def _build_multi_param_figure(
         ax_kwargs = {"projection": proj_spec.map_crs} if proj_spec.use_cartopy else {}
         ax = fig.add_subplot(nrows, ncols, idx + 1, **ax_kwargs)
 
-        cmap = (
-            config.cmaps[idx]
-            if config.cmaps and idx < len(config.cmaps)
-            else (config.cmap or rp.default_cmap)
+        explicit_cmap = (
+            config.cmaps[idx] if config.cmaps and idx < len(config.cmaps) else config.cmap
         )
+        cmap = explicit_cmap or rp.default_cmap
         vmin, vmax = compute_color_bounds(
             da,
             time_dim=time_dim,
             vmin=config.vmin,
             vmax=config.vmax,
             robust=config.robust,
+            # Centring belongs to the default colourmap; an explicit choice keeps the data range.
+            center_zero=explicit_cmap is None and _is_diverging(cmap),
         )
         x_vals, y_vals = _extract_xy_coords(da, y_dim, x_dim, proj_spec.coord_scale)
         frame_2d = _extract_2d_values(da.isel({time_dim: 0}), y_dim, x_dim)

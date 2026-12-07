@@ -68,7 +68,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("air_temperature",),
         short_names=("t2m", "2t", "tas", "temp_2m", "t_2m", "tmp2m", "temperature_2m"),
         display_name="2m Air Temperature",
-        default_cmap="RdYlBu_r",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("130",),
@@ -76,7 +76,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("air_temperature",),
         short_names=("t", "ta", "temp", "air_temperature"),
         display_name="Air Temperature",
-        default_cmap="RdYlBu_r",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("168",),
@@ -84,7 +84,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("dew_point_temperature",),
         short_names=("d2m", "2d", "tdps", "dpt2m"),
         display_name="2m Dew Point Temperature",
-        default_cmap="RdYlBu_r",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("151",),
@@ -184,7 +184,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("geopotential",),
         short_names=("z", "geopotential"),
         display_name="Geopotential",
-        default_cmap="coolwarm",
+        default_cmap="viridis",
     ),
     MeteoParamEntry(
         param_ids=("156",),
@@ -192,7 +192,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("geopotential_height",),
         short_names=("gh", "zg", "hgt"),
         display_name="Geopotential Height",
-        default_cmap="coolwarm",
+        default_cmap="viridis",
     ),
     MeteoParamEntry(
         param_ids=("133",),
@@ -232,7 +232,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("sea_surface_temperature",),
         short_names=("sst", "tos"),
         display_name="Sea Surface Temperature",
-        default_cmap="turbo",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("31",),

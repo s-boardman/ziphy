@@ -128,3 +128,15 @@ def test_float_wmo_id_attribute_matches_integer_query() -> None:
     )
     assert resolve_param(ds, "167").var_name == "a"
     assert describe_var_metadata(ds, "a")["wmo_id"] == "167"
+
+
+_UNIFORM_SEQUENTIAL = {"viridis", "plasma", "inferno", "magma", "cividis"}
+
+
+@pytest.mark.parametrize("param_id", ["167", "130", "168", "34", "129", "156"])
+def test_unsigned_quantities_default_to_perceptually_uniform_colourmaps(param_id: str) -> None:
+    """Temperature and height have no meaningful midpoint: no diverging/rainbow default."""
+    from ziphy.params import METEO_PARAM_REGISTRY
+
+    (entry,) = (e for e in METEO_PARAM_REGISTRY if param_id in e.param_ids)
+    assert entry.default_cmap in _UNIFORM_SEQUENTIAL
