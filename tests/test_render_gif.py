@@ -193,3 +193,62 @@ def test_render_from_icechunk_and_kerchunk(
     )
     assert res_kc.n_frames == 3
     _assert_valid_gif(out_kc, expected_frames=3)
+
+
+def test_static_region_has_identical_colours_across_frames(tmp_path: Path) -> None:
+    """Data that does not change between frames must render to identical pixels in every frame.
+
+    Quantising each frame to its own palette shifts colours frame to frame (visible shimmer
+    under a fixed colourbar).
+    """
+    import numpy as np
+    import pandas as pd
+
+    # Two panels with different colourmaps give > 256 colours, so quantisation is lossy
+    # (as in real frames with coastlines, text and a colourbar).
+    n_t, n_lat, n_lon = 4, 60, 120
+    rng = np.random.default_rng(1)
+    gradient = np.tile(np.linspace(0.0, 1.0, n_lon // 2), (n_lat, 1))
+    data = np.empty((n_t, n_lat, n_lon), dtype="float32")
+    for t in range(n_t):
+        data[t, :, : n_lon // 2] = gradient  # static left half
+        data[t, :, n_lon // 2 :] = rng.random((n_lat, n_lon // 2))  # changing right half
+    ds = xr.Dataset(
+        {
+            "field_a": (("time", "lat", "lon"), data, {"units": "1"}),
+            "field_b": (("time", "lat", "lon"), data[:, ::-1, :], {"units": "1"}),
+        },
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "lat": np.linspace(-10.0, 10.0, n_lat),
+            "lon": np.linspace(0.0, 39.0, n_lon),
+        },
+    )
+    out = tmp_path / "static.gif"
+    create_gif(
+        ds,
+        RenderConfig(
+            params=["field_a", "field_b"],
+            output=out,
+            time_dim="time",
+            projection="none",
+            cmaps=["viridis", "magma"],
+            vmin=0.0,
+            vmax=1.0,
+            dpi=72,
+            figsize=(10.0, 4.0),
+        ),
+    )
+
+    frames = []
+    with Image.open(out) as img:
+        for i in range(img.n_frames):
+            img.seek(i)
+            frames.append(np.asarray(img.convert("RGB")))
+    h, w, _ = frames[0].shape
+    # Central band of the static (left) half of each panel.
+    rows = slice(int(0.35 * h), int(0.65 * h))
+    crops = [(rows, slice(int(0.08 * w), int(0.2 * w))), (rows, slice(int(0.58 * w), int(0.7 * w)))]
+    for frame in frames[1:]:
+        for crop in crops:
+            np.testing.assert_array_equal(frame[crop], frames[0][crop])

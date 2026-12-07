@@ -432,7 +432,7 @@ def create_gif(
 
         suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
         fig.suptitle(suptitle, fontsize=11.5, fontweight="bold")
-        frames.append(figure_to_quantized_frame(fig))
+        frames.append(figure_to_quantized_frame(fig, palette=frames[0] if frames else None))
         if on_frame is not None:
             on_frame(t_idx + 1, n_frames)
 
