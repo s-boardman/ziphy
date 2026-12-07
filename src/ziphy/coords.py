@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -433,14 +434,22 @@ def format_time_labels(ds_subset: xr.Dataset, time_dim: str) -> list[str]:
 _RUN_TIME_NAMES = ("forecast_reference_time", "init_time", "reference_time")
 
 
-def describe_fixed_coords(da: xr.DataArray, time_dim: str) -> str:
+def describe_fixed_coords(
+    da: xr.DataArray,
+    time_dim: str,
+    pinned_dims: Collection[str] | None = None,
+) -> str:
     """Describe the scalar (pinned) coordinates of a frame, e.g. run time, level, member.
 
+    Pass the source dataset's dimension names as ``pinned_dims`` to list only dimensions
+    that were selected down to one value, skipping auxiliary scalar coordinates.
     Returns e.g. "Run 2023-01-31 18:00Z · pressure 85000 Pa · member 0", or "" if none.
     """
     parts: list[str] = []
     for name, coord in da.coords.items():
         name = str(name)
+        if pinned_dims is not None and name not in pinned_dims:
+            continue
         # valid_time is already in the frame label.
         if coord.ndim != 0 or name in (time_dim, "valid_time"):
             continue

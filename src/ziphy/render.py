@@ -436,7 +436,7 @@ def create_gif(
         header_prefix = config.title or single
 
     # Second title line: what every frame was pinned to (run, level, member, reduction).
-    fixed = [describe_fixed_coords(arrays[0], time_dim)]
+    fixed = [describe_fixed_coords(arrays[0], time_dim, pinned_dims={str(d) for d in ds.dims})]
     if config.reduce is not None:
         fixed.append(f"ensemble {config.reduce}")
     fixed_line = " · ".join(part for part in fixed if part)
@@ -464,7 +464,7 @@ def create_gif(
         suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
         if fixed_line:
             suptitle = f"{suptitle}\n{fixed_line}"
-        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold")
+        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", wrap=True)
         frames.append(figure_to_quantized_frame(fig, palette=frames[0] if frames else None))
         if on_frame is not None:
             on_frame(t_idx + 1, n_frames)

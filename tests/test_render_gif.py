@@ -390,3 +390,43 @@ def test_render_title_names_ensemble_reduction(
         store_options=StoreOptions(group="multi_level/pressure"),
     )
     assert "ensemble mean" in titles[0]
+
+
+def test_render_title_lists_only_pinned_dimensions(tmp_path: Path, monkeypatch) -> None:
+    """Auxiliary coordinates along a pinned dimension (dynamical.org's
+    `expected_forecast_length` along init_time) are not selections and must not appear."""
+    import numpy as np
+    import pandas as pd
+    import ziphy.render as render_mod
+
+    ds = xr.Dataset(
+        {"t2m": (("init_time", "lead_time", "lat", "lon"), np.zeros((2, 2, 3, 4), "float32"))},
+        coords={
+            "init_time": pd.date_range("2026-12-05", periods=2, freq="6h"),
+            "lead_time": pd.to_timedelta([0, 6], unit="h"),
+            "expected_forecast_length": ("init_time", pd.to_timedelta([360, 360], unit="h")),
+            "lat": np.linspace(50.0, 52.0, 3),
+            "lon": np.linspace(0.0, 3.0, 4),
+        },
+    )
+    titles: list[str] = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        titles.append(fig.get_suptitle())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        ds,
+        RenderConfig(
+            params=["t2m"],
+            output=tmp_path / "p.gif",
+            time_dim="lead_time",
+            isel={"init_time": 0},
+            projection="none",
+            dpi=50,
+        ),
+    )
+    assert "Run 2026-12-05 00:00Z" in titles[0]
+    assert "expected_forecast_length" not in titles[0]
