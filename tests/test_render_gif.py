@@ -473,3 +473,52 @@ def test_coarsen_one_keeps_full_resolution() -> None:
     da = xr.DataArray(np.zeros((1000, 1200)), dims=("lat", "lon"))
     assert downsample_spatial(da, "lat", "lon", coarsen=1, max_pixels=900).shape == (1000, 1200)
     assert downsample_spatial(da, "lat", "lon", max_pixels=900).shape == (500, 600)
+
+
+def test_ensemble_grid_reads_each_chunk_once_per_frame(tmp_path: Path, monkeypatch) -> None:
+    """When one stored chunk holds all members, a frame must read it once, not once per member."""
+    import numpy as np
+    import pandas as pd
+    import zarr.codecs
+
+    n_t, n_m = 4, 6
+    ds = xr.Dataset(
+        {"t2m": (("time", "member", "lat", "lon"), np.random.rand(n_t, n_m, 5, 6).astype("f4"))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "member": np.arange(n_m),
+            "lat": np.linspace(0.0, 4.0, 5),
+            "lon": np.linspace(0.0, 5.0, 6),
+        },
+    )
+    path = tmp_path / "ens.zarr"
+    ds.to_zarr(
+        path, zarr_format=3, consolidated=False, encoding={"t2m": {"chunks": (1, n_m, 5, 6)}}
+    )
+
+    # Count chunk decompressions at the codec: zarr reads local chunks through a fast path
+    # that bypasses store wrappers, but every chunk read is decoded once (the async decode
+    # path delegates to `_decode_sync`).
+    decodes: list[int] = []
+    original_sync = zarr.codecs.ZstdCodec._decode_sync
+    data_chunk_bytes = n_m * 5 * 6 * 4  # only count t2m chunks, not coordinate arrays
+
+    def counting_sync(self, *args, **kwargs):
+        out = original_sync(self, *args, **kwargs)
+        if len(out) == data_chunk_bytes:
+            decodes.append(1)
+        return out
+
+    monkeypatch.setattr(zarr.codecs.ZstdCodec, "_decode_sync", counting_sync)
+    store = path
+    create_gif(
+        store,
+        RenderConfig(
+            params=["t2m"], output=tmp_path / "e.gif", time_dim="time", projection="none", dpi=40
+        ),
+    )
+    # 4 chunks for the colour range + 4 frames x 1 chunk. Per-member reads would be ~4 + 4 x 6.
+    assert decodes, "no chunk decodes recorded: the test is not observing reads"
+    # Each of the 4 time chunks holds all 6 members. Colour range: 4 decodes; frames: 4.
+    # Reading members one by one decodes each chunk 6 times per frame (4 + 6 + 3 x 6 = 28).
+    assert len(decodes) == 2 * n_t

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import cartopy.feature as cfeature
+import dask
 import numpy as np
 import xarray as xr
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -265,7 +266,7 @@ def _build_ensemble_figure(
     panels: list[_PanelArtist] = []
     compact = n_members > 4
 
-    first_time_slice = da.isel({time_dim: 0})
+    first_time_slice = da.isel({time_dim: 0}).compute()  # load all members in one read
     for idx in range(n_members):
         ax = flat_axes[idx]
         frame_2d = _extract_2d_values(first_time_slice.isel({realization_dim: idx}), y_dim, x_dim)
@@ -451,11 +452,20 @@ def create_gif(
     frames = []
     for t_idx, t_label in enumerate(time_labels):
         if t_idx > 0:
-            for panel, p_da in zip(panels, panel_arrays, strict=True):
-                frame_2d = _extract_2d_values(
-                    p_da.isel({time_dim: t_idx}), panel.y_dim, panel.x_dim
+            if mode == "ensemble_grid":
+                # Load every member of the frame in one read, then split in memory: members
+                # usually share chunks, which per-member reads would decode once per member.
+                frame_all = arrays[0].isel({time_dim: t_idx}).compute()
+                frame_slices = [
+                    frame_all.isel({realization_dim: i}) for i in range(len(panel_arrays))
+                ]
+            else:
+                # Different variables: one compute so dask can read them concurrently.
+                frame_slices = dask.compute(
+                    *[p_da.isel({time_dim: t_idx}) for p_da in panel_arrays]
                 )
-                _update_panel(panel, frame_2d)
+            for panel, frame_da in zip(panels, frame_slices, strict=True):
+                _update_panel(panel, _extract_2d_values(frame_da, panel.y_dim, panel.x_dim))
         if (check_low or check_high) and any(
             _panel_exceeds_bounds(panel, check_low, check_high) for panel in panels
         ):
