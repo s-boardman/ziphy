@@ -646,6 +646,19 @@ def prepare_selection(
             f"Specified realization dimension '{spec.realization_dim}' not found on all variables."
         )
 
+    ensemble_options = {
+        "--realization": spec.realization,
+        "--reduce": spec.reduce,
+        "--realizations": spec.realizations,
+        "--max-realizations": spec.max_realizations,
+    }
+    used = [name for name, value in ensemble_options.items() if value is not None]
+    if realization_dim is None and used:
+        raise CoordinateResolutionError(
+            f"{', '.join(used)} given, but the selected data has no ensemble/realization "
+            "dimension. Use --realization-dim to name it if it was not detected."
+        )
+
     mode: PlotMode = "multi_param"
     if realization_dim is not None:
         if spec.realization is not None and spec.reduce is not None:

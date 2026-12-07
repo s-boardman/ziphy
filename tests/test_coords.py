@@ -295,3 +295,15 @@ def test_isel_out_of_range_is_a_clear_error(aifs_ensemble_dataset: xr.Dataset) -
             ["t2m"],
             SelectionSpec(time_dim="lead_time", isel={"init_time": 5}),
         )
+
+
+@pytest.mark.parametrize(
+    "spec_kwargs",
+    [{"realization": 0}, {"reduce": "mean"}, {"realizations": ["0"]}, {"max_realizations": 2}],
+)
+def test_ensemble_options_without_ensemble_dimension_are_an_error(
+    surface_dataset: xr.Dataset, spec_kwargs: dict
+) -> None:
+    """Asking for an ensemble mean of deterministic data must not silently plot the raw field."""
+    with pytest.raises(CoordinateResolutionError, match="no ensemble/realization dimension"):
+        prepare_selection(surface_dataset, ["t2m"], SelectionSpec(time_dim="time", **spec_kwargs))
