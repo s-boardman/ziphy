@@ -122,6 +122,13 @@ def _apply_initial_selectors(
             raise CoordinateResolutionError(
                 f"--isel dimension(s) {missing} not found in dataset dims {list(out.dims)}."
             )
+        for dim, idx in valid_isel.items():
+            size = out.sizes[dim]
+            if not -size <= idx < size:
+                raise CoordinateResolutionError(
+                    f"--isel {dim}={idx} is out of range: '{dim}' has size {size} "
+                    f"(valid indices {-size}..{size - 1})."
+                )
         out = out.isel(valid_isel)
     if sel:
         valid_sel = {k: v for k, v in sel.items() if k in out.dims or k in out.coords}

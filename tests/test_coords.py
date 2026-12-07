@@ -286,3 +286,12 @@ def test_realizations_subset_by_label() -> None:
         _members_numbered_from_one(), ["t"], SelectionSpec(realizations=["2", "4"])
     )
     assert arrays[0].coords["member"].values.tolist() == [2, 4]
+
+
+def test_isel_out_of_range_is_a_clear_error(aifs_ensemble_dataset: xr.Dataset) -> None:
+    with pytest.raises(CoordinateResolutionError, match=r"init_time.*size 2"):
+        prepare_selection(
+            aifs_ensemble_dataset,
+            ["t2m"],
+            SelectionSpec(time_dim="lead_time", isel={"init_time": 5}),
+        )
