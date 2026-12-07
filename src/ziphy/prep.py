@@ -127,7 +127,8 @@ def downsample_spatial(
 
     ny = da.sizes[y_dim]
     nx = da.sizes[x_dim]
-    if coarsen is not None and coarsen > 1:
+    if coarsen is not None and coarsen >= 1:
+        # An explicit stride (including 1 = full resolution) overrides auto-downsampling.
         step_y = coarsen
         step_x = coarsen
     else:

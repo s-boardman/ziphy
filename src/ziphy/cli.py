@@ -267,7 +267,11 @@ def render_cmd(
         bool, typer.Option("--robust", help="Use 2nd-98th percentile color bounds.")
     ] = False,
     coarsen: Annotated[
-        int | None, typer.Option("--coarsen", help="Explicit spatial stride factor.")
+        int | None,
+        typer.Option(
+            "--coarsen",
+            help="Explicit spatial stride factor (1 = full resolution; overrides --max-pixels).",
+        ),
     ] = None,
     max_pixels: Annotated[
         int,

@@ -454,3 +454,22 @@ def test_vmin_above_data_maximum_is_a_clear_error() -> None:
         compute_color_bounds(da, "time", vmin=5.0)
     with pytest.raises(ValueError, match="must be less than"):
         compute_color_bounds(da, "time", vmin=2.0, vmax=1.0)
+
+
+def test_coarsen_zero_still_means_auto() -> None:
+    """Only a stride of 1 or more is an explicit request; 0 keeps the auto-downsampling."""
+    import numpy as np
+    from ziphy.prep import downsample_spatial
+
+    da = xr.DataArray(np.zeros((1000, 1200), "float32"), dims=("lat", "lon"))
+    assert downsample_spatial(da, "lat", "lon", coarsen=0, max_pixels=900).shape == (500, 600)
+
+
+def test_coarsen_one_keeps_full_resolution() -> None:
+    """`--coarsen 1` asks for no striding; it must override the --max-pixels auto-downsampling."""
+    import numpy as np
+    from ziphy.prep import downsample_spatial
+
+    da = xr.DataArray(np.zeros((1000, 1200)), dims=("lat", "lon"))
+    assert downsample_spatial(da, "lat", "lon", coarsen=1, max_pixels=900).shape == (1000, 1200)
+    assert downsample_spatial(da, "lat", "lon", max_pixels=900).shape == (500, 600)
