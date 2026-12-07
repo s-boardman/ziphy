@@ -242,3 +242,47 @@ def test_inspect_time_dim_without_coordinate() -> None:
     ds = xr.Dataset({"v": (("time", "latitude", "longitude"), np.zeros((3, 2, 2)))})
     (summary,) = inspect_dataset(ds, "x", "zarr").time_dims
     assert (summary.start_label, summary.end_label) == ("time=0", "time=2")
+
+
+def _members_numbered_from_one() -> xr.Dataset:
+    return xr.Dataset(
+        {
+            "t": (
+                ("time", "member", "lat", "lon"),
+                np.arange(2 * 4 * 2 * 2, dtype="f4").reshape(2, 4, 2, 2),
+            )
+        },
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "member": [1, 2, 3, 4],
+            "lat": [0.0, 1.0],
+            "lon": [0.0, 1.0],
+        },
+    )
+
+
+def test_realization_selected_by_label_not_position() -> None:
+    arrays, *_ = prepare_selection(
+        _members_numbered_from_one(), ["t"], SelectionSpec(realization=2)
+    )
+    assert int(arrays[0].coords["member"]) == 2
+
+
+def test_unknown_realization_label_is_an_error_not_a_position() -> None:
+    """Members are numbered 1..4: `-r 0` must not silently plot member 1."""
+    with pytest.raises(CoordinateResolutionError, match=r"Available: \[1, 2, 3, 4\]"):
+        prepare_selection(_members_numbered_from_one(), ["t"], SelectionSpec(realization=0))
+
+
+def test_unknown_realizations_subset_label_is_an_error() -> None:
+    with pytest.raises(CoordinateResolutionError, match="Available"):
+        prepare_selection(
+            _members_numbered_from_one(), ["t"], SelectionSpec(realizations=["1", "5"])
+        )
+
+
+def test_realizations_subset_by_label() -> None:
+    arrays, *_ = prepare_selection(
+        _members_numbered_from_one(), ["t"], SelectionSpec(realizations=["2", "4"])
+    )
+    assert arrays[0].coords["member"].values.tolist() == [2, 4]

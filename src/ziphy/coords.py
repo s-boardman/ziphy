@@ -525,26 +525,41 @@ def detect_spatial_dims(da: xr.DataArray) -> tuple[str, str]:
     return y_dim, x_dim
 
 
+def _realization_index(da: xr.DataArray, realization_dim: str, member: str | int) -> int:
+    """Position of a realization given by label (or by position if there is no coordinate)."""
+    if realization_dim in da.coords:
+        labels = da.coords[realization_dim].values.tolist()
+        coerced = _coerce_scalar(str(member)) if isinstance(member, str) else member
+        if coerced in labels:
+            return labels.index(coerced)
+        as_text = [str(v) for v in labels]
+        if str(member) in as_text:
+            return as_text.index(str(member))
+        # Never fall back to a position here: with members numbered 1..N, "0" would
+        # silently select member 1.
+        raise CoordinateResolutionError(
+            f"Realization '{member}' not found in '{realization_dim}'. Available: {labels}"
+        )
+    try:
+        idx = int(member)
+    except (ValueError, TypeError) as exc:
+        raise CoordinateResolutionError(
+            f"Realization '{member}' is not a valid position in '{realization_dim}'."
+        ) from exc
+    if not -da.sizes[realization_dim] <= idx < da.sizes[realization_dim]:
+        raise CoordinateResolutionError(
+            f"Realization position {idx} is out of range for '{realization_dim}' "
+            f"(size {da.sizes[realization_dim]})."
+        )
+    return idx
+
+
 def _select_realization_member(
     da: xr.DataArray,
     realization_dim: str,
     member: str | int,
 ) -> xr.DataArray:
-    if realization_dim in da.coords:
-        coord_vals = da.coords[realization_dim].values
-        coerced = _coerce_scalar(str(member)) if isinstance(member, str) else member
-        if coerced in coord_vals:
-            return da.sel({realization_dim: coerced})
-        if str(member) in [str(v) for v in coord_vals]:
-            idx = [str(v) for v in coord_vals].index(str(member))
-            return da.isel({realization_dim: idx})
-    try:
-        idx = int(member)
-        return da.isel({realization_dim: idx})
-    except (ValueError, TypeError, IndexError) as exc:
-        raise CoordinateResolutionError(
-            f"Realization '{member}' not found in '{realization_dim}'."
-        ) from exc
+    return da.isel({realization_dim: _realization_index(da, realization_dim, member)})
 
 
 def _reduce_realizations(da: xr.DataArray, realization_dim: str, op: ReduceOp) -> xr.DataArray:
@@ -646,17 +661,9 @@ def prepare_selection(
         else:
             mode = "ensemble_grid"
             if spec.realizations:
-                idxs = []
-                coord_vals = (
-                    arrays[0].coords[realization_dim].values
-                    if realization_dim in arrays[0].coords
-                    else None
-                )
-                for r in spec.realizations:
-                    if coord_vals is not None and _coerce_scalar(str(r)) in coord_vals:
-                        idxs.append(list(coord_vals).index(_coerce_scalar(str(r))))
-                    else:
-                        idxs.append(int(r))
+                idxs = [
+                    _realization_index(arrays[0], realization_dim, r) for r in spec.realizations
+                ]
                 arrays = [arrays[0].isel({realization_dim: idxs})]
             elif spec.max_realizations is not None:
                 arrays = [arrays[0].isel({realization_dim: slice(0, spec.max_realizations)})]
