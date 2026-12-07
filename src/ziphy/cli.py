@@ -389,6 +389,14 @@ def render_cmd(
             f"({result.n_frames} frames, {result.n_panels} panel(s), "
             f"mode={result.mode}, {size_kb:.1f} KiB)"
         )
+        for rp in result.resolved_params:
+            if "level not verified" in rp.match_reason:
+                console.print(
+                    f"[yellow]Warning:[/yellow] '{rp.query}' matched '{rp.var_name}' by CF "
+                    "standard_name only; the dataset does not say which level it is. "
+                    f"Use -p {rp.var_name} if that is the variable you want.",
+                    soft_wrap=True,
+                )
         if result.clipped_frames:
             console.print(
                 f"[yellow]Warning:[/yellow] {result.clipped_frames} frame(s) exceed the colour "

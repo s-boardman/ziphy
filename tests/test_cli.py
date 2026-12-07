@@ -146,3 +146,31 @@ def test_render_warns_when_frames_are_clipped(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert "1 frame(s) exceed the colour range" in res.output
+
+
+def test_render_warns_when_wmo_id_matched_only_by_cf_name(tmp_path: Path) -> None:
+    import numpy as np
+    import pandas as pd
+    import xarray as xr
+
+    ds = xr.Dataset(
+        {
+            "temperature": (
+                ("time", "lat", "lon"),
+                np.random.default_rng(0).random((2, 3, 4)).astype("float32"),
+                {"standard_name": "air_temperature", "units": "K"},
+            )
+        },
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "lat": [0.0, 1.0, 2.0],
+            "lon": [0.0, 1.0, 2.0, 3.0],
+        },
+    )
+    store = tmp_path / "pl.zarr"
+    ds.to_zarr(store, zarr_format=3, consolidated=False)
+    res = runner.invoke(
+        app, ["render", str(store), "-p", "167", "--proj", "none", "-o", str(tmp_path / "x.gif")]
+    )
+    assert res.exit_code == 0, res.output
+    assert "matched 'temperature' by CF standard_name only" in res.output
