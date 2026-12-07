@@ -193,3 +193,16 @@ def test_find_array_groups_flat(surface_zarr_v3_path: Path) -> None:
     from ziphy.store import find_array_groups
 
     assert find_array_groups(str(surface_zarr_v3_path), StoreOptions()) == [""]
+
+
+def test_anonymous_credentials_for_gcs_virtual_chunks() -> None:
+    """Virtual Icechunk stores whose chunks live on GCS (e.g. ECMWF open data) must open
+    anonymously with --anon."""
+    from types import SimpleNamespace
+
+    from ziphy.store import _default_virtual_credentials
+
+    repo = SimpleNamespace(
+        config=SimpleNamespace(virtual_chunk_containers={"gs://ecmwf-open-data/": None})
+    )
+    assert _default_virtual_credentials(repo, StoreOptions(anon=True)) is not None

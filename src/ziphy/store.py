@@ -174,7 +174,7 @@ def _default_virtual_credentials(
             )
         elif scheme in {"gs", "gcs"}:
             creds[prefix] = (
-                icechunk.gcs_anonymous_credentials()
+                icechunk.gcs_credentials(anonymous=True)
                 if options.anon
                 else icechunk.gcs_from_env_credentials()
             )
