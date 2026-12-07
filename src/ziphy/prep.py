@@ -149,6 +149,8 @@ def compute_color_bounds(
 ) -> tuple[float, float]:
     """Compute global (vmin, vmax) across sampled frames to avoid GIF color flickering."""
     if vmin is not None and vmax is not None:
+        if vmin >= vmax:
+            raise ValueError(f"--vmin ({vmin}) must be less than --vmax ({vmax}).")
         return float(vmin), float(vmax)
 
     n_time = da.sizes[time_dim]
@@ -161,7 +163,12 @@ def compute_color_bounds(
     arr = np.asarray(sample.compute().values, dtype=np.float64)
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
-        return (0.0 if vmin is None else float(vmin), 1.0 if vmax is None else float(vmax))
+        # No data to range over: honour the one bound given and use a unit-width scale.
+        if vmin is not None:
+            return float(vmin), float(vmin) + 1.0
+        if vmax is not None:
+            return float(vmax) - 1.0, float(vmax)
+        return 0.0, 1.0
 
     if robust:
         lo, hi = np.percentile(finite, [2.0, 98.0])
@@ -170,6 +177,14 @@ def compute_color_bounds(
 
     final_lo = float(vmin) if vmin is not None else float(lo)
     final_hi = float(vmax) if vmax is not None else float(hi)
+    if vmin is not None and final_lo > final_hi:
+        raise ValueError(
+            f"--vmin {vmin} is not below the data maximum ({final_hi:g}); set --vmax as well."
+        )
+    if vmax is not None and final_lo > final_hi:
+        raise ValueError(
+            f"--vmax {vmax} is not above the data minimum ({final_lo:g}); set --vmin as well."
+        )
     if final_lo == final_hi:
         final_hi = final_lo + 1.0
     return final_lo, final_hi

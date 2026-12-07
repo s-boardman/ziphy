@@ -430,3 +430,27 @@ def test_render_title_lists_only_pinned_dimensions(tmp_path: Path, monkeypatch) 
     )
     assert "Run 2026-12-05 00:00Z" in titles[0]
     assert "expected_forecast_length" not in titles[0]
+
+
+def test_one_sided_bound_on_all_nan_data_is_not_reversed() -> None:
+    import numpy as np
+    from ziphy.prep import compute_color_bounds
+
+    empty = xr.DataArray(np.full((2, 3), np.nan), dims=("time", "x"))
+    lo, hi = compute_color_bounds(empty, "time", vmin=5.0)
+    assert lo == 5.0 and hi > lo
+    lo, hi = compute_color_bounds(empty, "time", vmax=-5.0)
+    assert hi == -5.0 and lo < hi
+
+
+def test_vmin_above_data_maximum_is_a_clear_error() -> None:
+    """A one-sided --vmin above the data must not silently produce a reversed colour scale."""
+    import numpy as np
+    import pytest
+    from ziphy.prep import compute_color_bounds
+
+    da = xr.DataArray(np.linspace(0.0, 1.0, 8).reshape(2, 2, 2), dims=("time", "y", "x"))
+    with pytest.raises(ValueError, match="--vmin 5"):
+        compute_color_bounds(da, "time", vmin=5.0)
+    with pytest.raises(ValueError, match="must be less than"):
+        compute_color_bounds(da, "time", vmin=2.0, vmax=1.0)
