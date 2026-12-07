@@ -213,3 +213,32 @@ def test_describe_fixed_coords_lists_pinned_selections() -> None:
     assert "Run 2023-01-31 18:00Z" in text
     assert "pressure 85000 Pa" in text
     assert "member 0" in text
+
+
+def test_inspect_time_bounds_do_not_index_data_variables(
+    aifs_ensemble_dataset: xr.Dataset, monkeypatch
+) -> None:
+    """Reading start/end labels must only touch coordinates. Indexing every data variable
+    with a list rebuilds each dask graph: ~6 minutes on a store with millions of chunks
+    (dynamical.org AIFS ENS virtual store)."""
+    from ziphy.prep import inspect_dataset
+
+    indexed_vars: list[str] = []
+    original_isel = xr.Dataset.isel
+
+    def recording_isel(self, *args, **kwargs):
+        indexed_vars.extend(str(v) for v in self.data_vars)
+        return original_isel(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.Dataset, "isel", recording_isel)
+    info = inspect_dataset(aifs_ensemble_dataset, "x", "zarr")
+    assert indexed_vars == []
+    assert {t.name for t in info.time_dims} == {"init_time", "lead_time"}
+
+
+def test_inspect_time_dim_without_coordinate() -> None:
+    from ziphy.prep import inspect_dataset
+
+    ds = xr.Dataset({"v": (("time", "latitude", "longitude"), np.zeros((3, 2, 2)))})
+    (summary,) = inspect_dataset(ds, "x", "zarr").time_dims
+    assert (summary.start_label, summary.end_label) == ("time=0", "time=2")

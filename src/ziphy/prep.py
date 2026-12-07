@@ -57,11 +57,17 @@ class DatasetInspection:
 def inspect_dataset(ds: xr.Dataset, source_label: str, backend: str) -> DatasetInspection:
     """Extract temporal bounds, realization dims, and CF/WMO variable summaries."""
     time_summaries: list[TimeDimSummary] = []
+    # Labels only need coordinates; indexing the data variables would rebuild every dask
+    # graph (minutes on stores with millions of chunks).
+    coords_only = ds.coords.to_dataset()
     for tdim in detect_time_dims(ds):
         size = ds.sizes[tdim]
         if size > 0:
-            edge_ds = ds.isel({tdim: [0, size - 1]}) if size > 1 else ds.isel({tdim: [0]})
-            labels = format_time_labels(edge_ds, tdim)
+            edges = [0, size - 1] if size > 1 else [0]
+            if tdim in coords_only.dims:
+                labels = format_time_labels(coords_only.isel({tdim: edges}), tdim)
+            else:
+                labels = [f"{tdim}={i}" for i in edges]
             start_lbl = labels[0]
             end_lbl = labels[-1]
         else:
