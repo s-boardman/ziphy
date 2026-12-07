@@ -152,3 +152,64 @@ def test_inspect_detects_realization_with_aux_vars(aifs_ensemble_dataset: xr.Dat
     info = inspect_dataset(ds, "x", "zarr")
     assert info.realization_dim == "ensemble_member"
     assert info.realization_count == 6
+
+
+def _numeric_lead_time_dataset() -> xr.Dataset:
+    """Lead time stored as int32 hours (as Firecube/UM writes it), not timedelta64."""
+    return xr.Dataset(
+        {"t": (("forecast_period", "latitude", "longitude"), np.zeros((3, 2, 2), "float32"))},
+        coords={
+            "forecast_reference_time": np.datetime64("2023-01-31T18:00", "ns"),
+            "forecast_period": (
+                "forecast_period",
+                np.array([0, 6, 12], dtype="int32"),
+                {"standard_name": "forecast_period", "units": "hours"},
+            ),
+            "latitude": [0.0, 1.0],
+            "longitude": [0.0, 1.0],
+        },
+    )
+
+
+def test_numeric_forecast_period_labels_show_valid_time() -> None:
+    from ziphy.coords import format_time_labels
+
+    ds = _numeric_lead_time_dataset().isel(forecast_period=[0, 1])
+    assert format_time_labels(ds, "forecast_period") == [
+        "2023-01-31 18:00Z (+0h)",
+        "2023-02-01 00:00Z (+6h)",
+    ]
+
+
+def test_numeric_forecast_period_accepts_duration_bounds() -> None:
+    idx = filter_time_range(_numeric_lead_time_dataset(), "forecast_period", "6h", "12h")
+    assert idx.tolist() == [1, 2]
+
+
+def test_plain_number_bounds_on_integer_hours_lead_axis_still_work() -> None:
+    """Before lead times in hours were decoded, `--start 6 --end 12` filtered them as plain
+    numbers; keep that working (read in the axis' own units)."""
+    ds = _numeric_lead_time_dataset()  # forecast_period = [0, 6, 12] hours, with init time
+    assert filter_time_range(ds, "forecast_period", "6", "12").tolist() == [1, 2]
+    no_init = ds.drop_vars("forecast_reference_time")
+    assert filter_time_range(no_init, "forecast_period", "6", None).tolist() == [1, 2]
+
+
+def test_describe_fixed_coords_lists_pinned_selections() -> None:
+    from ziphy.coords import describe_fixed_coords
+
+    da = xr.DataArray(
+        np.zeros((2, 2, 2)),
+        dims=("forecast_period", "latitude", "longitude"),
+        coords={
+            "forecast_reference_time": np.datetime64("2023-01-31T18:00", "ns"),
+            "pressure": ((), np.float32(85000.0), {"units": "Pa"}),
+            "realization": ((), np.int32(0), {"standard_name": "realization"}),
+            "latitude": [0.0, 1.0],
+            "longitude": [0.0, 1.0],
+        },
+    )
+    text = describe_fixed_coords(da, "forecast_period")
+    assert "Run 2023-01-31 18:00Z" in text
+    assert "pressure 85000 Pa" in text
+    assert "member 0" in text

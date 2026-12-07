@@ -203,13 +203,48 @@ def detect_realization_dim(ds: xr.Dataset, arrays: list[xr.DataArray]) -> str | 
     return None
 
 
+_TIMEDELTA_UNITS = {
+    "d": "D",
+    "day": "D",
+    "days": "D",
+    "h": "h",
+    "hr": "h",
+    "hrs": "h",
+    "hour": "h",
+    "hours": "h",
+    "min": "min",
+    "minute": "min",
+    "minutes": "min",
+    "s": "s",
+    "sec": "s",
+    "second": "s",
+    "seconds": "s",
+}
+
+
+def _as_timedelta_coord(coord: xr.DataArray) -> xr.DataArray | None:
+    """Return a numeric lead-time coordinate (e.g. int hours) as timedelta64, else None.
+
+    Recent xarray versions leave `forecast_period` stored as integers with `units: hours`
+    undecoded, so it would otherwise be treated as a plain number.
+    """
+    if np.issubdtype(coord.dtype, np.timedelta64):
+        return coord
+    if not np.issubdtype(coord.dtype, np.number):
+        return None
+    unit = _TIMEDELTA_UNITS.get(str(coord.attrs.get("units", "")).strip().lower())
+    if unit is None:
+        return None
+    return coord.copy(data=pd.to_timedelta(np.asarray(coord.values), unit=unit).values)
+
+
 def _resolve_valid_time_coord(ds: xr.Dataset, time_dim: str) -> xr.DataArray | None:
     if "valid_time" in ds.coords and ds.coords["valid_time"].dims == (time_dim,):
         return ds.coords["valid_time"]
     if time_dim not in ds.coords:
         return None
-    lead_coord = ds.coords[time_dim]
-    if not np.issubdtype(lead_coord.dtype, np.timedelta64):
+    lead_coord = _as_timedelta_coord(ds.coords[time_dim])
+    if lead_coord is None:
         return None
     for init_name in ("init_time", "forecast_reference_time", "time"):
         if init_name in ds.coords and init_name != time_dim:
@@ -285,6 +320,14 @@ def _is_duration_expr(text: str | None) -> bool:
     return bool(text and _DURATION_RE.match(text.strip()))
 
 
+def _is_plain_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
 def filter_time_range(
     ds: xr.Dataset,
     time_dim: str,
@@ -312,10 +355,20 @@ def filter_time_range(
     else:
         coord = ds.coords[time_dim]
         values = coord.values
+        td_coord = _as_timedelta_coord(coord)
 
-        if np.issubdtype(coord.dtype, np.timedelta64):
+        bounds = [b for b in (start_date, end_date) if b]
+        if np.issubdtype(coord.dtype, np.number) and all(_is_plain_number(b) for b in bounds):
+            # Bare numbers on a numeric axis are read in the axis' own units (e.g. hours).
+            mask = np.ones(len(values), dtype=bool)
+            if start_date:
+                mask &= values >= float(start_date)
+            if end_date:
+                mask &= values <= float(end_date)
+            indices = np.flatnonzero(mask)
+        elif td_coord is not None:
             if _is_duration_expr(start_date) or _is_duration_expr(end_date):
-                td_vals = pd.to_timedelta(values)
+                td_vals = pd.to_timedelta(td_coord.values)
                 mask = np.ones(len(td_vals), dtype=bool)
                 if start_date:
                     mask &= td_vals >= pd.Timedelta(start_date.strip().lstrip("+"))
@@ -334,13 +387,6 @@ def filter_time_range(
                 indices = _filter_datetime_values(
                     valid_coord.values, start_date, end_date, time_dim
                 )
-        elif np.issubdtype(coord.dtype, np.number):
-            mask = np.ones(len(values), dtype=bool)
-            if start_date is not None:
-                mask &= values >= float(start_date)
-            if end_date is not None:
-                mask &= values <= float(end_date)
-            indices = np.flatnonzero(mask)
         else:
             indices = _filter_datetime_values(values, start_date, end_date, time_dim)
 
@@ -366,10 +412,11 @@ def format_time_labels(ds_subset: xr.Dataset, time_dim: str) -> list[str]:
 
     coord = ds_subset.coords[time_dim]
     values = coord.values
+    td_coord = _as_timedelta_coord(coord)
 
-    if np.issubdtype(coord.dtype, np.timedelta64):
+    if td_coord is not None:
         valid_coord = _resolve_valid_time_coord(ds_subset, time_dim)
-        td_strs = [_format_timedelta(v) for v in pd.to_timedelta(values)]
+        td_strs = [_format_timedelta(v) for v in pd.to_timedelta(td_coord.values)]
         if valid_coord is not None:
             dt_strs = [_format_datetime_val(v) for v in valid_coord.values]
             return [f"{dt} ({td})" for dt, td in zip(dt_strs, td_strs, strict=True)]
@@ -381,6 +428,41 @@ def format_time_labels(ds_subset: xr.Dataset, time_dim: str) -> list[str]:
         return [_format_datetime_val(v) for v in values]
 
     return [str(v) for v in values]
+
+
+_RUN_TIME_NAMES = ("forecast_reference_time", "init_time", "reference_time")
+
+
+def describe_fixed_coords(da: xr.DataArray, time_dim: str) -> str:
+    """Describe the scalar (pinned) coordinates of a frame, e.g. run time, level, member.
+
+    Returns e.g. "Run 2023-01-31 18:00Z · pressure 85000 Pa · member 0", or "" if none.
+    """
+    parts: list[str] = []
+    for name, coord in da.coords.items():
+        name = str(name)
+        # valid_time is already in the frame label.
+        if coord.ndim != 0 or name in (time_dim, "valid_time"):
+            continue
+        value = coord.values[()]
+        if name in _RUN_TIME_NAMES:
+            parts.insert(0, f"Run {_format_datetime_val(value)}")
+            continue
+        if np.issubdtype(coord.dtype, np.datetime64):
+            text = _format_datetime_val(value)
+        elif np.issubdtype(coord.dtype, np.number):
+            text = f"{float(value):g}" if np.issubdtype(coord.dtype, np.floating) else str(value)
+        else:
+            text = str(value)
+        is_member = name in _REALIZATION_CANDIDATES or (
+            str(coord.attrs.get("standard_name", "")).lower() == "realization"
+        )
+        units = str(coord.attrs.get("units", "")).strip()
+        label = "member" if is_member else name
+        if units and units != "1" and not is_member:
+            text = f"{text} {units}"
+        parts.append(f"{label} {text}")
+    return " · ".join(parts)
 
 
 def _format_timedelta(td: pd.Timedelta) -> str:

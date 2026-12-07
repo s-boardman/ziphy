@@ -17,6 +17,7 @@ from ziphy.coords import (
     PlotMode,
     ReduceOp,
     SelectionSpec,
+    describe_fixed_coords,
     detect_spatial_dims,
     prepare_selection,
 )
@@ -431,7 +432,14 @@ def create_gif(
             time_dim,
             config,
         )
-        header_prefix = config.title or ""
+        single = _param_label(resolved_params[0]) if len(resolved_params) == 1 else ""
+        header_prefix = config.title or single
+
+    # Second title line: what every frame was pinned to (run, level, member, reduction).
+    fixed = [describe_fixed_coords(arrays[0], time_dim)]
+    if config.reduce is not None:
+        fixed.append(f"ensemble {config.reduce}")
+    fixed_line = " · ".join(part for part in fixed if part)
 
     n_frames = len(time_labels)
     # Auto colour bounds come from a sample of frames, so unsampled frames can exceed them.
@@ -454,6 +462,8 @@ def create_gif(
             clipped_frames += 1
 
         suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
+        if fixed_line:
+            suptitle = f"{suptitle}\n{fixed_line}"
         fig.suptitle(suptitle, fontsize=11.5, fontweight="bold")
         frames.append(figure_to_quantized_frame(fig, palette=frames[0] if frames else None))
         if on_frame is not None:

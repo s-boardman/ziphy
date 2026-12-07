@@ -326,3 +326,67 @@ def test_no_clipping_reported_for_explicit_bounds_or_robust(tmp_path: Path) -> N
     )
     assert explicit.clipped_frames == 0
     assert robust.clipped_frames == 0
+
+
+def test_render_title_includes_valid_time_and_fixed_coords(
+    tmp_path: Path, sharded_zarr_path: Path, monkeypatch
+) -> None:
+    import ziphy.render as render_mod
+
+    titles: list[str] = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        titles.append(fig.get_suptitle())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        sharded_zarr_path,
+        RenderConfig(
+            params=["air_temperature"],
+            output=tmp_path / "t.gif",
+            time_dim="forecast_period",
+            isel={"forecast_reference_time": -1},
+            sel={"pressure": 85000},
+            realization=0,
+            projection="none",
+            dpi=50,
+        ),
+        store_options=StoreOptions(group="multi_level/pressure"),
+    )
+    assert titles[1].splitlines()[0].endswith("2023-02-01 00:00Z (+6h)")
+    assert "Air Temperature" in titles[1]
+    assert "Run 2023-01-31 18:00Z" in titles[1]
+    assert "pressure 85000 Pa" in titles[1]
+    assert "member 0" in titles[1]
+
+
+def test_render_title_names_ensemble_reduction(
+    tmp_path: Path, sharded_zarr_path: Path, monkeypatch
+) -> None:
+    import ziphy.render as render_mod
+
+    titles: list[str] = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        titles.append(fig.get_suptitle())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        sharded_zarr_path,
+        RenderConfig(
+            params=["air_temperature"],
+            output=tmp_path / "m.gif",
+            time_dim="forecast_period",
+            isel={"forecast_reference_time": -1},
+            sel={"pressure": 85000},
+            reduce="mean",
+            projection="none",
+            dpi=50,
+        ),
+        store_options=StoreOptions(group="multi_level/pressure"),
+    )
+    assert "ensemble mean" in titles[0]
