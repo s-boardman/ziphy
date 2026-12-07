@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -44,6 +45,38 @@ class OpenedDatastore:
     dataset: xr.Dataset
     backend: str
     source_label: str
+
+
+def _inner_chunks_for_sharded(ds: xr.Dataset) -> dict[str, int]:
+    """Per-dimension inner chunk sizes for sharded Zarr v3 variables (empty if none are sharded).
+
+    xarray's preferred dask chunk for a sharded array is the whole shard, so reading one 2D
+    field would decode every inner chunk in that shard. Chunking by the inner chunk shape
+    reads only what is needed.
+    """
+    sizes: dict[str, int] = {}
+    for var in ds.variables.values():
+        if var.encoding.get("shards") is None or var.encoding.get("chunks") is None:
+            continue
+        for dim, size in zip(var.dims, var.encoding["chunks"], strict=True):
+            sizes[str(dim)] = min(int(size), sizes.get(str(dim), int(size)))
+    return sizes
+
+
+def _open_zarr_dataset(store: Any, *, group: str | None, consolidated: bool | None) -> xr.Dataset:
+    """Open a Zarr store with xarray, using inner chunks for sharded arrays."""
+    ds = xr.open_zarr(store, group=group, consolidated=consolidated)
+    inner = _inner_chunks_for_sharded(ds)
+    if not inner:
+        return ds
+    with warnings.catch_warnings():
+        # xarray treats the shard as the stored chunk; splitting it on inner-chunk
+        # boundaries is exactly what we want here.
+        warnings.filterwarnings("ignore", message=".*separate the stored chunks.*")
+        rechunked = xr.open_zarr(store, group=group, consolidated=consolidated, chunks=inner)
+    # Keep unsharded arrays on their stored chunks; only sharded ones need inner chunks.
+    sharded = [name for name, var in ds.variables.items() if var.encoding.get("shards")]
+    return ds.assign({name: rechunked[name] for name in sharded if name in ds.data_vars})
 
 
 def _is_remote_url(source: str) -> bool:
@@ -172,7 +205,7 @@ def _open_icechunk(source: str, options: StoreOptions) -> OpenedDatastore:
         session = repo.readonly_session(branch=options.branch)
         ref_label = f"branch={options.branch}"
 
-    ds = xr.open_zarr(session.store, group=options.group, consolidated=False)
+    ds = _open_zarr_dataset(session.store, group=options.group, consolidated=False)
     return OpenedDatastore(
         dataset=ds,
         backend=f"icechunk ({ref_label})",
@@ -224,7 +257,7 @@ def _open_kerchunk(source: str, options: StoreOptions) -> OpenedDatastore:
             **ref_kwargs,
         )
         store = zarr.storage.FsspecStore(fs, read_only=True, path="")
-        ds = xr.open_zarr(store, group=options.group, consolidated=False)
+        ds = _open_zarr_dataset(store, group=options.group, consolidated=False)
         return OpenedDatastore(
             dataset=ds,
             backend="kerchunk (FsspecStore)",
@@ -260,7 +293,7 @@ def _open_zarr(source: str, options: StoreOptions) -> OpenedDatastore:
 
     for consolidated in consolidated_candidates:
         try:
-            ds = xr.open_zarr(
+            ds = _open_zarr_dataset(
                 open_target,
                 group=options.group,
                 consolidated=consolidated,
@@ -294,11 +327,11 @@ def open_datastore(
         return OpenedDatastore(dataset=source, backend="xarray.Dataset", source_label="<memory>")
 
     if isinstance(source, icechunk.Session):
-        ds = xr.open_zarr(source.store, group=opts.group, consolidated=False)
+        ds = _open_zarr_dataset(source.store, group=opts.group, consolidated=False)
         return OpenedDatastore(dataset=ds, backend="icechunk.Session", source_label="<session>")
 
     if isinstance(source, zarr.abc.store.Store):
-        ds = xr.open_zarr(source, group=opts.group, consolidated=False)
+        ds = _open_zarr_dataset(source, group=opts.group, consolidated=False)
         return OpenedDatastore(
             dataset=ds,
             backend=type(source).__name__,

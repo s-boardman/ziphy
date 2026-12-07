@@ -251,3 +251,58 @@ def kerchunk_json_path(tmp_path: Path, surface_dataset: xr.Dataset) -> Path:
     ref_path = tmp_path / "virtual_refs.json"
     ref_path.write_text(json_dumps(refs))
     return ref_path
+
+
+@pytest.fixture
+def sharded_zarr_path(tmp_path: Path) -> Path:
+    """Zarr v3 store laid out like a Firecube MOGREPS-G output: nested group, sharded arrays."""
+    dims = (
+        "forecast_reference_time",
+        "realization",
+        "forecast_period",
+        "pressure",
+        "latitude",
+        "longitude",
+    )
+    shape = (2, 3, 4, 3, 12, 16)
+    rng = np.random.default_rng(0)
+    ds = xr.Dataset(
+        {
+            "air_temperature": (
+                dims,
+                (250.0 + 30.0 * rng.random(shape)).astype("float32"),
+                {"standard_name": "air_temperature", "units": "K"},
+            )
+        },
+        coords={
+            "forecast_reference_time": pd.date_range("2023-01-31T12:00", periods=2, freq="6h"),
+            "realization": (
+                "realization",
+                np.arange(3, dtype="int32"),
+                {"standard_name": "realization"},
+            ),
+            "forecast_period": (
+                "forecast_period",
+                np.array([0, 6, 12, 18], dtype="int32"),
+                {"standard_name": "forecast_period", "units": "hours"},
+            ),
+            "pressure": (
+                "pressure",
+                np.array([100000, 85000, 50000], dtype="float32"),
+                {"units": "Pa"},
+            ),
+            "latitude": np.linspace(-80.0, 80.0, 12),
+            "longitude": np.linspace(0.0, 337.5, 16),
+        },
+    )
+    path = tmp_path / "firecube_like.zarr"
+    ds.to_zarr(
+        path,
+        group="multi_level/pressure",
+        zarr_format=3,
+        consolidated=False,
+        encoding={
+            "air_temperature": {"shards": (1, 1, 4, 3, 12, 16), "chunks": (1, 1, 1, 1, 12, 16)}
+        },
+    )
+    return path
