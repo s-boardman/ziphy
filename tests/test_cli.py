@@ -120,3 +120,29 @@ def test_render_empty_root_suggests_groups(tmp_path: Path, sharded_zarr_path: Pa
     )
     assert res.exit_code == 1
     assert "--group multi_level/pressure" in res.output
+
+
+def test_render_warns_when_frames_are_clipped(tmp_path: Path) -> None:
+    import numpy as np
+    import pandas as pd
+    import xarray as xr
+
+    data = np.random.default_rng(2).random((20, 6, 8)).astype("float32")
+    data[:, 0, 0], data[:, 0, 1] = 0.0, 1.0
+    data[1, 2, 3] = 10.0  # frame 1 is not among the 8 sampled frames
+    ds = xr.Dataset(
+        {"field": (("time", "lat", "lon"), data)},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=20, freq="h"),
+            "lat": np.linspace(-10.0, 10.0, 6),
+            "lon": np.linspace(0.0, 14.0, 8),
+        },
+    )
+    store = tmp_path / "spike.zarr"
+    ds.to_zarr(store, zarr_format=3, consolidated=False)
+    res = runner.invoke(
+        app,
+        ["render", str(store), "-p", "field", "--proj", "none", "-o", str(tmp_path / "s.gif")],
+    )
+    assert res.exit_code == 0, res.output
+    assert "1 frame(s) exceed the colour range" in res.output

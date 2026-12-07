@@ -389,6 +389,13 @@ def render_cmd(
             f"({result.n_frames} frames, {result.n_panels} panel(s), "
             f"mode={result.mode}, {size_kb:.1f} KiB)"
         )
+        if result.clipped_frames:
+            console.print(
+                f"[yellow]Warning:[/yellow] {result.clipped_frames} frame(s) exceed the colour "
+                "range sampled from 8 frames; values are clipped. "
+                "Set --vmin/--vmax to fix the scale.",
+                soft_wrap=True,
+            )
     except (
         DatastoreOpenError,
         ParameterResolutionError,

@@ -83,6 +83,7 @@ class RenderResult:
     realization_dim: str | None
     n_panels: int
     file_size_bytes: int
+    clipped_frames: int = 0
 
 
 @dataclass
@@ -187,6 +188,18 @@ def _update_panel(panel: _PanelArtist, data: np.ndarray) -> None:
         if coll is not panel.mesh and hasattr(coll, "_wrapped_collection_fix"):
             coll.remove()
     panel.mesh = new_mesh
+
+
+def _panel_exceeds_bounds(panel: _PanelArtist, check_low: bool, check_high: bool) -> bool:
+    """True if the panel's current data falls outside its colour range on a checked side."""
+    values = np.ma.masked_invalid(np.ma.asarray(panel.mesh.get_array(), dtype=np.float64))
+    if values.count() == 0:
+        return False
+    # Frames are drawn as float32 while bounds come from the source dtype (often float64):
+    # compare at float32 precision so rounding at the extremes is not reported as clipping.
+    vmin, vmax = np.float32(panel.vmin), np.float32(panel.vmax)
+    values = values.astype(np.float32)
+    return bool((check_low and values.min() < vmin) or (check_high and values.max() > vmax))
 
 
 def _param_label(rp: ResolvedParam) -> str:
@@ -421,6 +434,12 @@ def create_gif(
         header_prefix = config.title or ""
 
     n_frames = len(time_labels)
+    # Auto colour bounds come from a sample of frames, so unsampled frames can exceed them.
+    # --robust clips by design and explicit bounds are the user's choice, so only check
+    # the automatically chosen side(s).
+    check_low = config.vmin is None and not config.robust
+    check_high = config.vmax is None and not config.robust
+    clipped_frames = 0
     frames = []
     for t_idx, t_label in enumerate(time_labels):
         if t_idx > 0:
@@ -429,6 +448,10 @@ def create_gif(
                     p_da.isel({time_dim: t_idx}), panel.y_dim, panel.x_dim
                 )
                 _update_panel(panel, frame_2d)
+        if (check_low or check_high) and any(
+            _panel_exceeds_bounds(panel, check_low, check_high) for panel in panels
+        ):
+            clipped_frames += 1
 
         suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
         fig.suptitle(suptitle, fontsize=11.5, fontweight="bold")
@@ -453,4 +476,5 @@ def create_gif(
         realization_dim=realization_dim,
         n_panels=len(panels),
         file_size_bytes=out_path.stat().st_size,
+        clipped_frames=clipped_frames,
     )

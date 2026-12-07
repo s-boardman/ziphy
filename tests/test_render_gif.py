@@ -252,3 +252,77 @@ def test_static_region_has_identical_colours_across_frames(tmp_path: Path) -> No
     for frame in frames[1:]:
         for crop in crops:
             np.testing.assert_array_equal(frame[crop], frames[0][crop])
+
+
+def _spiky_dataset(n_t: int, spike_frame: int):
+    import numpy as np
+    import pandas as pd
+
+    data = np.random.default_rng(2).random((n_t, 6, 8)).astype("float32")
+    data[:, 0, 0], data[:, 0, 1] = 0.0, 1.0  # every frame spans exactly [0, 1] ...
+    data[spike_frame, 2, 3] = 10.0  # ... except one spike
+    return xr.Dataset(
+        {"field": (("time", "lat", "lon"), data)},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "lat": np.linspace(-10.0, 10.0, 6),
+            "lon": np.linspace(0.0, 14.0, 8),
+        },
+    )
+
+
+def test_clipping_reported_when_unsampled_frame_exceeds_bounds(tmp_path: Path) -> None:
+    # Colour bounds sample frames [0, 2, 5, 8, 10, 13, 16, 19]; frame 1 is not sampled.
+    res = create_gif(
+        _spiky_dataset(20, spike_frame=1),
+        RenderConfig(params=["field"], output=tmp_path / "c.gif", projection="none", dpi=50),
+    )
+    assert res.clipped_frames == 1
+
+
+def test_no_clipping_when_all_frames_sampled(tmp_path: Path) -> None:
+    res = create_gif(
+        _spiky_dataset(6, spike_frame=1),
+        RenderConfig(params=["field"], output=tmp_path / "c.gif", projection="none", dpi=50),
+    )
+    assert res.clipped_frames == 0
+
+
+def test_no_false_clipping_for_float64_data(tmp_path: Path) -> None:
+    """Bounds come from float64 data but frames are drawn as float32; rounding the maximum
+    up must not be reported as clipping."""
+    import numpy as np
+    import pandas as pd
+
+    for seed in range(10):
+        data = np.random.default_rng(seed).random((4, 6, 8)) * 300.0  # float64
+        ds = xr.Dataset(
+            {"field": (("time", "lat", "lon"), data)},
+            coords={
+                "time": pd.date_range("2026-01-01", periods=4, freq="h"),
+                "lat": np.linspace(-10.0, 10.0, 6),
+                "lon": np.linspace(0.0, 14.0, 8),
+            },
+        )
+        res = create_gif(
+            ds, RenderConfig(params=["field"], output=tmp_path / "f.gif", projection="none", dpi=30)
+        )
+        assert res.clipped_frames == 0, seed
+
+
+def test_no_clipping_reported_for_explicit_bounds_or_robust(tmp_path: Path) -> None:
+    ds = _spiky_dataset(20, spike_frame=1)
+    explicit = create_gif(
+        ds,
+        RenderConfig(
+            params=["field"], output=tmp_path / "e.gif", projection="none", vmin=0, vmax=1, dpi=50
+        ),
+    )
+    robust = create_gif(
+        ds,
+        RenderConfig(
+            params=["field"], output=tmp_path / "r.gif", projection="none", robust=True, dpi=50
+        ),
+    )
+    assert explicit.clipped_frames == 0
+    assert robust.clipped_frames == 0
