@@ -70,8 +70,13 @@ def inspect_dataset(ds: xr.Dataset, source_label: str, backend: str) -> DatasetI
             TimeDimSummary(name=tdim, size=size, start_label=start_lbl, end_label=end_lbl)
         )
 
-    var_list = list(ds.data_vars.values())
-    real_dim = detect_realization_dim(ds, var_list) if var_list else None
+    # The dataset has an ensemble dimension if any variable has one. Checking all variables
+    # together would let bookkeeping variables (grid mapping, model version) or static
+    # fields (orography) hide it.
+    real_dim = next(
+        (dim for da in ds.data_vars.values() if (dim := detect_realization_dim(ds, [da]))),
+        None,
+    )
     real_count = ds.sizes[real_dim] if real_dim else None
 
     var_summaries: list[VariableSummary] = []

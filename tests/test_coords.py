@@ -126,3 +126,29 @@ def test_bbox_handles_0_to_360_longitudes() -> None:
     lat_out = arrays[0].coords["latitude"].values
     assert lon_out.min() >= -20.0 and lon_out.max() <= 30.0
     assert lat_out.min() >= 30.0 and lat_out.max() <= 60.0
+
+
+def test_inspect_detects_realization_with_static_2d_field(
+    aifs_ensemble_dataset: xr.Dataset,
+) -> None:
+    """A static 2-D field such as orography has no member dimension; it must not hide one."""
+    from ziphy.prep import inspect_dataset
+
+    ds = aifs_ensemble_dataset.assign(
+        orography=(("latitude", "longitude"), np.zeros((12, 24), "float32"))
+    )
+    assert inspect_dataset(ds, "x", "zarr").realization_dim == "ensemble_member"
+
+
+def test_inspect_detects_realization_with_aux_vars(aifs_ensemble_dataset: xr.Dataset) -> None:
+    """Scalar/1-D bookkeeping variables (grid mapping, model version) must not hide the
+    ensemble dimension, as in UM/Firecube output with `um_version` and `latitude_longitude`."""
+    from ziphy.prep import inspect_dataset
+
+    ds = aifs_ensemble_dataset.assign(
+        um_version=("init_time", np.array(["13.0", "13.0"])),
+        latitude_longitude=((), np.int32(0), {"grid_mapping_name": "latitude_longitude"}),
+    )
+    info = inspect_dataset(ds, "x", "zarr")
+    assert info.realization_dim == "ensemble_member"
+    assert info.realization_count == 6
