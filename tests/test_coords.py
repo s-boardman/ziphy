@@ -307,3 +307,29 @@ def test_ensemble_options_without_ensemble_dimension_are_an_error(
     """Asking for an ensemble mean of deterministic data must not silently plot the raw field."""
     with pytest.raises(CoordinateResolutionError, match="no ensemble/realization dimension"):
         prepare_selection(surface_dataset, ["t2m"], SelectionSpec(time_dim="time", **spec_kwargs))
+
+
+def _lead_time_ds() -> xr.Dataset:
+    return xr.Dataset(
+        {"v": ("lead_time", np.zeros(4))},
+        coords={"lead_time": pd.to_timedelta([0, 6, 12, 18], unit="h")},
+    )
+
+
+def test_duration_unit_spellings_accepted_by_the_pattern_are_parsed() -> None:
+    assert filter_time_range(_lead_time_ds(), "lead_time", "0hrs", "12hrs").tolist() == [0, 1, 2]
+    assert filter_time_range(_lead_time_ds(), "lead_time", "0h", "1wk").tolist() == [0, 1, 2, 3]
+
+
+def test_mixed_duration_and_date_bounds_are_a_clear_error() -> None:
+    with pytest.raises(CoordinateResolutionError, match="both durations or both dates"):
+        filter_time_range(_lead_time_ds(), "lead_time", "0h", "2026-01-01")
+
+
+def test_duration_bounds_on_a_date_axis_are_a_clear_error() -> None:
+    ds = xr.Dataset(
+        {"v": ("time", np.zeros(4))},
+        coords={"time": pd.date_range("2026-01-01", periods=4, freq="6h")},
+    )
+    with pytest.raises(CoordinateResolutionError, match="is a duration"):
+        filter_time_range(ds, "time", "0h", "6h")

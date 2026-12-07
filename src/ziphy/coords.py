@@ -328,6 +328,28 @@ def _is_duration_expr(text: str | None) -> bool:
     return bool(text and _DURATION_RE.match(text.strip()))
 
 
+# Unit spellings accepted by _DURATION_RE that pandas does not understand.
+_PANDAS_DURATION_UNITS = {
+    "hrs": "h",
+    "hr": "h",
+    "d": "D",
+    "w": "W",
+    "wk": "W",
+    "wks": "W",
+    "week": "W",
+    "weeks": "W",
+}
+
+
+def _parse_duration(text: str) -> pd.Timedelta:
+    match = re.match(r"^\s*\+?\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z]+)\s*$", text)
+    if match:
+        number, unit = match.groups()
+        unit = _PANDAS_DURATION_UNITS.get(unit.lower(), unit)
+        return pd.Timedelta(float(number), unit=unit)
+    return pd.Timedelta(text.strip().lstrip("+"))
+
+
 def _is_plain_number(text: str) -> bool:
     try:
         float(text)
@@ -366,6 +388,13 @@ def filter_time_range(
         td_coord = _as_timedelta_coord(coord)
 
         bounds = [b for b in (start_date, end_date) if b]
+        n_durations = sum(_is_duration_expr(b) for b in bounds)
+        if 0 < n_durations < len(bounds):
+            raise CoordinateResolutionError(
+                f"Date range bounds ({start_date} to {end_date}) mix a duration and a date; "
+                "use both durations or both dates."
+            )
+
         if np.issubdtype(coord.dtype, np.number) and all(_is_plain_number(b) for b in bounds):
             # Bare numbers on a numeric axis are read in the axis' own units (e.g. hours).
             mask = np.ones(len(values), dtype=bool)
@@ -375,13 +404,13 @@ def filter_time_range(
                 mask &= values <= float(end_date)
             indices = np.flatnonzero(mask)
         elif td_coord is not None:
-            if _is_duration_expr(start_date) or _is_duration_expr(end_date):
+            if n_durations:
                 td_vals = pd.to_timedelta(td_coord.values)
                 mask = np.ones(len(td_vals), dtype=bool)
                 if start_date:
-                    mask &= td_vals >= pd.Timedelta(start_date.strip().lstrip("+"))
+                    mask &= td_vals >= _parse_duration(start_date)
                 if end_date:
-                    mask &= td_vals <= pd.Timedelta(end_date.strip().lstrip("+"))
+                    mask &= td_vals <= _parse_duration(end_date)
                 indices = np.flatnonzero(mask)
             else:
                 valid_coord = _resolve_valid_time_coord(ds, time_dim)
@@ -395,6 +424,11 @@ def filter_time_range(
                 indices = _filter_datetime_values(
                     valid_coord.values, start_date, end_date, time_dim
                 )
+        elif n_durations:
+            raise CoordinateResolutionError(
+                f"'{bounds[0]}' is a duration, but '{time_dim}' is a date axis. Use dates, "
+                "or animate a lead-time axis (e.g. -t lead_time) to use durations."
+            )
         else:
             indices = _filter_datetime_values(values, start_date, end_date, time_dim)
 
