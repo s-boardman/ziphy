@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import fsspec
 import icechunk
 import xarray as xr
+import zarr
 import zarr.abc.store
 import zarr.storage
 from fsspec.implementations.reference import ReferenceFileSystem
@@ -314,6 +315,31 @@ def _open_zarr(source: str, options: StoreOptions) -> OpenedDatastore:
                 "Check the dataset URL (for example `.../latest.zarr`) or provide `--group`."
             ) from last_exc
     raise DatastoreOpenError(f"Failed to open Zarr store '{source}': {last_exc}") from last_exc
+
+
+def find_array_groups(source: str, options: StoreOptions) -> list[str]:
+    """List groups (relative paths, "" for the root) that directly contain arrays.
+
+    Used to point users at nested groups when the opened group has no variables.
+    Only plain Zarr stores are searched; returns [] for other formats or on any error.
+    """
+    if detect_store_format(source, options) != "zarr":
+        return []
+    storage_opts = dict(options.storage_options or {})
+    scheme = urlparse(source).scheme.lower()
+    if options.anon and scheme == "s3":
+        storage_opts.setdefault("anon", True)
+    if options.anon and scheme in {"gs", "gcs"}:
+        storage_opts.setdefault("token", "anon")
+    try:
+        root = zarr.open_group(source, mode="r", storage_options=storage_opts if scheme else None)
+        groups: set[str] = set()
+        for path, obj in root.members(max_depth=None):
+            if isinstance(obj, zarr.Array):
+                groups.add(path.rsplit("/", 1)[0] if "/" in path else "")
+        return sorted(groups)
+    except Exception:
+        return []
 
 
 def open_datastore(

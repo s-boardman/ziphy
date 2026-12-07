@@ -99,3 +99,24 @@ def test_cli_render_reports_errors_cleanly(
         ],
     )
     assert res.exit_code == 1
+
+
+def test_inspect_empty_root_suggests_groups(sharded_zarr_path: Path) -> None:
+    res = runner.invoke(app, ["inspect", str(sharded_zarr_path)])
+    assert res.exit_code == 0, res.output
+    assert "--group multi_level/pressure" in res.output
+
+
+def test_inspect_header_shows_group(sharded_zarr_path: Path) -> None:
+    res = runner.invoke(app, ["inspect", str(sharded_zarr_path), "--group", "multi_level/pressure"])
+    assert res.exit_code == 0, res.output
+    assert "Group: multi_level/pressure" in res.output
+
+
+def test_render_empty_root_suggests_groups(tmp_path: Path, sharded_zarr_path: Path) -> None:
+    res = runner.invoke(
+        app,
+        ["render", str(sharded_zarr_path), "-p", "air_temperature", "-o", str(tmp_path / "x.gif")],
+    )
+    assert res.exit_code == 1
+    assert "--group multi_level/pressure" in res.output

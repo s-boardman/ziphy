@@ -181,3 +181,15 @@ def test_sharded_store_open_does_not_warn_about_chunks(sharded_zarr_path: Path) 
         warnings.simplefilter("always")
         open_datastore(sharded_zarr_path, StoreOptions(group="multi_level/pressure"))
     assert not [w for w in caught if "separate the stored chunks" in str(w.message)]
+
+
+def test_find_array_groups_nested(sharded_zarr_path: Path) -> None:
+    from ziphy.store import find_array_groups
+
+    assert find_array_groups(str(sharded_zarr_path), StoreOptions()) == ["multi_level/pressure"]
+
+
+def test_find_array_groups_flat(surface_zarr_v3_path: Path) -> None:
+    from ziphy.store import find_array_groups
+
+    assert find_array_groups(str(surface_zarr_v3_path), StoreOptions()) == [""]
