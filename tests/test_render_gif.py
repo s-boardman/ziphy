@@ -193,3 +193,402 @@ def test_render_from_icechunk_and_kerchunk(
     )
     assert res_kc.n_frames == 3
     _assert_valid_gif(out_kc, expected_frames=3)
+
+
+def test_static_region_has_identical_colours_across_frames(tmp_path: Path) -> None:
+    """Data that does not change between frames must render to identical pixels in every frame.
+
+    Quantising each frame to its own palette shifts colours frame to frame (visible shimmer
+    under a fixed colourbar).
+    """
+    import numpy as np
+    import pandas as pd
+
+    # Two panels with different colourmaps give > 256 colours, so quantisation is lossy
+    # (as in real frames with coastlines, text and a colourbar).
+    n_t, n_lat, n_lon = 4, 60, 120
+    rng = np.random.default_rng(1)
+    gradient = np.tile(np.linspace(0.0, 1.0, n_lon // 2), (n_lat, 1))
+    data = np.empty((n_t, n_lat, n_lon), dtype="float32")
+    for t in range(n_t):
+        data[t, :, : n_lon // 2] = gradient  # static left half
+        data[t, :, n_lon // 2 :] = rng.random((n_lat, n_lon // 2))  # changing right half
+    ds = xr.Dataset(
+        {
+            "field_a": (("time", "lat", "lon"), data, {"units": "1"}),
+            "field_b": (("time", "lat", "lon"), data[:, ::-1, :], {"units": "1"}),
+        },
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "lat": np.linspace(-10.0, 10.0, n_lat),
+            "lon": np.linspace(0.0, 39.0, n_lon),
+        },
+    )
+    out = tmp_path / "static.gif"
+    create_gif(
+        ds,
+        RenderConfig(
+            params=["field_a", "field_b"],
+            output=out,
+            time_dim="time",
+            projection="none",
+            cmaps=["viridis", "magma"],
+            vmin=0.0,
+            vmax=1.0,
+            dpi=72,
+            figsize=(10.0, 4.0),
+        ),
+    )
+
+    frames = []
+    with Image.open(out) as img:
+        for i in range(img.n_frames):
+            img.seek(i)
+            frames.append(np.asarray(img.convert("RGB")))
+    h, w, _ = frames[0].shape
+    # Central band of the static (left) half of each panel.
+    rows = slice(int(0.35 * h), int(0.65 * h))
+    crops = [(rows, slice(int(0.08 * w), int(0.2 * w))), (rows, slice(int(0.58 * w), int(0.7 * w)))]
+    for frame in frames[1:]:
+        for crop in crops:
+            np.testing.assert_array_equal(frame[crop], frames[0][crop])
+
+
+def _spiky_dataset(n_t: int, spike_frame: int):
+    import numpy as np
+    import pandas as pd
+
+    data = np.random.default_rng(2).random((n_t, 6, 8)).astype("float32")
+    data[:, 0, 0], data[:, 0, 1] = 0.0, 1.0  # every frame spans exactly [0, 1] ...
+    data[spike_frame, 2, 3] = 10.0  # ... except one spike
+    return xr.Dataset(
+        {"field": (("time", "lat", "lon"), data)},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "lat": np.linspace(-10.0, 10.0, 6),
+            "lon": np.linspace(0.0, 14.0, 8),
+        },
+    )
+
+
+def test_clipping_reported_when_unsampled_frame_exceeds_bounds(tmp_path: Path) -> None:
+    # Colour bounds sample frames [0, 2, 5, 8, 10, 13, 16, 19]; frame 1 is not sampled.
+    res = create_gif(
+        _spiky_dataset(20, spike_frame=1),
+        RenderConfig(params=["field"], output=tmp_path / "c.gif", projection="none", dpi=50),
+    )
+    assert res.clipped_frames == 1
+
+
+def test_no_clipping_when_all_frames_sampled(tmp_path: Path) -> None:
+    res = create_gif(
+        _spiky_dataset(6, spike_frame=1),
+        RenderConfig(params=["field"], output=tmp_path / "c.gif", projection="none", dpi=50),
+    )
+    assert res.clipped_frames == 0
+
+
+def test_no_false_clipping_for_float64_data(tmp_path: Path) -> None:
+    """Bounds come from float64 data but frames are drawn as float32; rounding the maximum
+    up must not be reported as clipping."""
+    import numpy as np
+    import pandas as pd
+
+    for seed in range(10):
+        data = np.random.default_rng(seed).random((4, 6, 8)) * 300.0  # float64
+        ds = xr.Dataset(
+            {"field": (("time", "lat", "lon"), data)},
+            coords={
+                "time": pd.date_range("2026-01-01", periods=4, freq="h"),
+                "lat": np.linspace(-10.0, 10.0, 6),
+                "lon": np.linspace(0.0, 14.0, 8),
+            },
+        )
+        res = create_gif(
+            ds, RenderConfig(params=["field"], output=tmp_path / "f.gif", projection="none", dpi=30)
+        )
+        assert res.clipped_frames == 0, seed
+
+
+def test_no_clipping_reported_for_explicit_bounds_or_robust(tmp_path: Path) -> None:
+    ds = _spiky_dataset(20, spike_frame=1)
+    explicit = create_gif(
+        ds,
+        RenderConfig(
+            params=["field"], output=tmp_path / "e.gif", projection="none", vmin=0, vmax=1, dpi=50
+        ),
+    )
+    robust = create_gif(
+        ds,
+        RenderConfig(
+            params=["field"], output=tmp_path / "r.gif", projection="none", robust=True, dpi=50
+        ),
+    )
+    assert explicit.clipped_frames == 0
+    assert robust.clipped_frames == 0
+
+
+def test_render_title_includes_valid_time_and_fixed_coords(
+    tmp_path: Path, sharded_zarr_path: Path, monkeypatch
+) -> None:
+    import ziphy.render as render_mod
+
+    titles: list[str] = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        titles.append(fig.get_suptitle())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        sharded_zarr_path,
+        RenderConfig(
+            params=["air_temperature"],
+            output=tmp_path / "t.gif",
+            time_dim="forecast_period",
+            isel={"forecast_reference_time": -1},
+            sel={"pressure": 85000},
+            realization=0,
+            projection="none",
+            dpi=50,
+        ),
+        store_options=StoreOptions(group="multi_level/pressure"),
+    )
+    assert titles[1].splitlines()[0].endswith("2023-02-01 00:00Z (+6h)")
+    assert "Air Temperature" in titles[1]
+    assert "Run 2023-01-31 18:00Z" in titles[1]
+    assert "pressure 85000 Pa" in titles[1]
+    assert "member 0" in titles[1]
+
+
+def test_render_title_names_ensemble_reduction(
+    tmp_path: Path, sharded_zarr_path: Path, monkeypatch
+) -> None:
+    import ziphy.render as render_mod
+
+    titles: list[str] = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        titles.append(fig.get_suptitle())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        sharded_zarr_path,
+        RenderConfig(
+            params=["air_temperature"],
+            output=tmp_path / "m.gif",
+            time_dim="forecast_period",
+            isel={"forecast_reference_time": -1},
+            sel={"pressure": 85000},
+            reduce="mean",
+            projection="none",
+            dpi=50,
+        ),
+        store_options=StoreOptions(group="multi_level/pressure"),
+    )
+    assert "ensemble mean" in titles[0]
+
+
+def test_render_title_lists_only_pinned_dimensions(tmp_path: Path, monkeypatch) -> None:
+    """Auxiliary coordinates along a pinned dimension (dynamical.org's
+    `expected_forecast_length` along init_time) are not selections and must not appear."""
+    import numpy as np
+    import pandas as pd
+    import ziphy.render as render_mod
+
+    ds = xr.Dataset(
+        {"t2m": (("init_time", "lead_time", "lat", "lon"), np.zeros((2, 2, 3, 4), "float32"))},
+        coords={
+            "init_time": pd.date_range("2026-12-05", periods=2, freq="6h"),
+            "lead_time": pd.to_timedelta([0, 6], unit="h"),
+            "expected_forecast_length": ("init_time", pd.to_timedelta([360, 360], unit="h")),
+            "lat": np.linspace(50.0, 52.0, 3),
+            "lon": np.linspace(0.0, 3.0, 4),
+        },
+    )
+    titles: list[str] = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        titles.append(fig.get_suptitle())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        ds,
+        RenderConfig(
+            params=["t2m"],
+            output=tmp_path / "p.gif",
+            time_dim="lead_time",
+            isel={"init_time": 0},
+            projection="none",
+            dpi=50,
+        ),
+    )
+    assert "Run 2026-12-05 00:00Z" in titles[0]
+    assert "expected_forecast_length" not in titles[0]
+
+
+def test_one_sided_bound_on_all_nan_data_is_not_reversed() -> None:
+    import numpy as np
+    from ziphy.prep import compute_color_bounds
+
+    empty = xr.DataArray(np.full((2, 3), np.nan), dims=("time", "x"))
+    lo, hi = compute_color_bounds(empty, "time", vmin=5.0)
+    assert lo == 5.0 and hi > lo
+    lo, hi = compute_color_bounds(empty, "time", vmax=-5.0)
+    assert hi == -5.0 and lo < hi
+
+
+def test_vmin_above_data_maximum_is_a_clear_error() -> None:
+    """A one-sided --vmin above the data must not silently produce a reversed colour scale."""
+    import numpy as np
+    import pytest
+    from ziphy.prep import compute_color_bounds
+
+    da = xr.DataArray(np.linspace(0.0, 1.0, 8).reshape(2, 2, 2), dims=("time", "y", "x"))
+    with pytest.raises(ValueError, match="--vmin 5"):
+        compute_color_bounds(da, "time", vmin=5.0)
+    with pytest.raises(ValueError, match="must be less than"):
+        compute_color_bounds(da, "time", vmin=2.0, vmax=1.0)
+
+
+def test_coarsen_zero_still_means_auto() -> None:
+    """Only a stride of 1 or more is an explicit request; 0 keeps the auto-downsampling."""
+    import numpy as np
+    from ziphy.prep import downsample_spatial
+
+    da = xr.DataArray(np.zeros((1000, 1200), "float32"), dims=("lat", "lon"))
+    assert downsample_spatial(da, "lat", "lon", coarsen=0, max_pixels=900).shape == (500, 600)
+
+
+def test_coarsen_one_keeps_full_resolution() -> None:
+    """`--coarsen 1` asks for no striding; it must override the --max-pixels auto-downsampling."""
+    import numpy as np
+    from ziphy.prep import downsample_spatial
+
+    da = xr.DataArray(np.zeros((1000, 1200)), dims=("lat", "lon"))
+    assert downsample_spatial(da, "lat", "lon", coarsen=1, max_pixels=900).shape == (1000, 1200)
+    assert downsample_spatial(da, "lat", "lon", max_pixels=900).shape == (500, 600)
+
+
+def test_ensemble_grid_reads_each_chunk_once_per_frame(tmp_path: Path, monkeypatch) -> None:
+    """When one stored chunk holds all members, a frame must read it once, not once per member."""
+    import numpy as np
+    import pandas as pd
+    import zarr.codecs
+
+    n_t, n_m = 4, 6
+    ds = xr.Dataset(
+        {"t2m": (("time", "member", "lat", "lon"), np.random.rand(n_t, n_m, 5, 6).astype("f4"))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "member": np.arange(n_m),
+            "lat": np.linspace(0.0, 4.0, 5),
+            "lon": np.linspace(0.0, 5.0, 6),
+        },
+    )
+    path = tmp_path / "ens.zarr"
+    ds.to_zarr(
+        path, zarr_format=3, consolidated=False, encoding={"t2m": {"chunks": (1, n_m, 5, 6)}}
+    )
+
+    # Count chunk decompressions at the codec: zarr reads local chunks through a fast path
+    # that bypasses store wrappers, but every chunk read is decoded once (the async decode
+    # path delegates to `_decode_sync`).
+    decodes: list[int] = []
+    original_sync = zarr.codecs.ZstdCodec._decode_sync
+    data_chunk_bytes = n_m * 5 * 6 * 4  # only count t2m chunks, not coordinate arrays
+
+    def counting_sync(self, *args, **kwargs):
+        out = original_sync(self, *args, **kwargs)
+        if len(out) == data_chunk_bytes:
+            decodes.append(1)
+        return out
+
+    monkeypatch.setattr(zarr.codecs.ZstdCodec, "_decode_sync", counting_sync)
+    store = path
+    create_gif(
+        store,
+        RenderConfig(
+            params=["t2m"], output=tmp_path / "e.gif", time_dim="time", projection="none", dpi=40
+        ),
+    )
+    # 4 chunks for the colour range + 4 frames x 1 chunk. Per-member reads would be ~4 + 4 x 6.
+    assert decodes, "no chunk decodes recorded: the test is not observing reads"
+    # Each of the 4 time chunks holds all 6 members. Colour range: 4 decodes; frames: 4.
+    # Reading members one by one decodes each chunk 6 times per frame (4 + 6 + 3 x 6 = 28).
+    assert len(decodes) == 2 * n_t
+
+
+def test_color_bounds_centred_on_zero_for_signed_data() -> None:
+    import numpy as np
+    from ziphy.prep import compute_color_bounds
+
+    signed = xr.DataArray(np.array([[-2.0, 5.0]]), dims=("time", "x"))
+    positive = xr.DataArray(np.array([[1.0, 5.0]]), dims=("time", "x"))
+    assert compute_color_bounds(signed, "time", center_zero=True) == (-5.0, 5.0)
+    assert compute_color_bounds(positive, "time", center_zero=True) == (1.0, 5.0)
+    assert compute_color_bounds(signed, "time") == (-2.0, 5.0)
+
+
+def test_explicit_colourmap_keeps_data_range(tmp_path: Path, monkeypatch) -> None:
+    """Centring is part of the default; an explicit --cmap keeps the plain data range."""
+    import numpy as np
+    import pandas as pd
+    import ziphy.render as render_mod
+
+    ds = xr.Dataset(
+        {"u10": (("time", "lat", "lon"), np.linspace(-2.0, 5.0, 2 * 3 * 4).reshape(2, 3, 4))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "lat": [0.0, 1.0, 2.0],
+            "lon": [0.0, 1.0, 2.0, 3.0],
+        },
+    )
+    clims = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        clims.append(fig.axes[0].collections[0].get_clim())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        ds,
+        RenderConfig(
+            params=["u10"], output=tmp_path / "u.gif", projection="none", dpi=40, cmap="RdBu_r"
+        ),
+    )
+    assert clims[0] == (-2.0, 5.0)
+
+
+def test_diverging_default_colourmap_is_centred_on_zero(tmp_path: Path, monkeypatch) -> None:
+    """u-wind defaults to RdBu_r; white must mean calm, so the auto range is symmetric."""
+    import numpy as np
+    import pandas as pd
+    import ziphy.render as render_mod
+
+    ds = xr.Dataset(
+        {"u10": (("time", "lat", "lon"), np.linspace(-2.0, 5.0, 2 * 3 * 4).reshape(2, 3, 4))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "lat": [0.0, 1.0, 2.0],
+            "lon": [0.0, 1.0, 2.0, 3.0],
+        },
+    )
+    clims = []
+    original = render_mod.figure_to_quantized_frame
+
+    def capture(fig, **kwargs):
+        clims.append(fig.axes[0].collections[0].get_clim())
+        return original(fig, **kwargs)
+
+    monkeypatch.setattr(render_mod, "figure_to_quantized_frame", capture)
+    create_gif(
+        ds, RenderConfig(params=["u10"], output=tmp_path / "u.gif", projection="none", dpi=40)
+    )
+    assert clims[0] == (-5.0, 5.0)

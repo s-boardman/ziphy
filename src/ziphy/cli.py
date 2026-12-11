@@ -21,7 +21,13 @@ from ziphy.params import ParameterResolutionError
 from ziphy.prep import inspect_dataset
 from ziphy.projection import ProjectionChoice
 from ziphy.render import RenderConfig, create_gif
-from ziphy.store import DatastoreOpenError, StoreFormat, StoreOptions, open_datastore
+from ziphy.store import (
+    DatastoreOpenError,
+    StoreFormat,
+    StoreOptions,
+    find_array_groups,
+    open_datastore,
+)
 
 app = typer.Typer(
     name="ziphy",
@@ -58,6 +64,19 @@ def _parse_pair(raw: str | None, name: str, cast: type[int] | type[float]) -> tu
         return (cast(parts[0]), cast(parts[1]))
     except ValueError as exc:
         raise typer.BadParameter(f"Invalid numeric values in {name}: {raw}") from exc
+
+
+def _group_hint(source: str, opts: StoreOptions) -> str:
+    """Suggest --group values when the opened group has no variables (empty if none found)."""
+    groups = [g for g in find_array_groups(source, opts) if g != (opts.group or "").strip("/")]
+    if not groups:
+        return ""
+    listed = ", ".join(g or "/" for g in groups)
+    first = groups[0] or "/"
+    return (
+        f"No variables in this group. Groups containing arrays: {listed}. "
+        f"Re-run with --group {first}"
+    )
 
 
 def _parse_csv_list(raw: str | None) -> list[str] | None:
@@ -116,10 +135,16 @@ def inspect_cmd(
     header_lines = [
         f"[bold]Source:[/bold] {info.source}",
         f"[bold]Backend:[/bold] {info.backend}",
+        *([f"[bold]Group:[/bold] {group}"] if group else []),
         "[bold]Dims:[/bold] " + ", ".join(f"{k}={v}" for k, v in info.dims.items()),
         real_line,
     ]
     console.print(Panel("\n".join(header_lines), title="ziphy inspect", expand=False))
+
+    if not info.variables:
+        hint = _group_hint(source, opts)
+        if hint:
+            console.print(f"[yellow]{hint}[/yellow]", soft_wrap=True)
 
     if info.time_dims:
         t_table = Table(title="Temporal Dimensions")
@@ -242,7 +267,11 @@ def render_cmd(
         bool, typer.Option("--robust", help="Use 2nd-98th percentile color bounds.")
     ] = False,
     coarsen: Annotated[
-        int | None, typer.Option("--coarsen", help="Explicit spatial stride factor.")
+        int | None,
+        typer.Option(
+            "--coarsen",
+            help="Explicit spatial stride factor (1 = full resolution; overrides --max-pixels).",
+        ),
     ] = None,
     max_pixels: Annotated[
         int,
@@ -364,6 +393,21 @@ def render_cmd(
             f"({result.n_frames} frames, {result.n_panels} panel(s), "
             f"mode={result.mode}, {size_kb:.1f} KiB)"
         )
+        for rp in result.resolved_params:
+            if "level not verified" in rp.match_reason:
+                console.print(
+                    f"[yellow]Warning:[/yellow] '{rp.query}' matched '{rp.var_name}' by CF "
+                    "standard_name only; the dataset does not say which level it is. "
+                    f"Use -p {rp.var_name} if that is the variable you want.",
+                    soft_wrap=True,
+                )
+        if result.clipped_frames:
+            console.print(
+                f"[yellow]Warning:[/yellow] {result.clipped_frames} frame(s) exceed the colour "
+                "range sampled from 8 frames; values are clipped. "
+                "Set --vmin/--vmax to fix the scale.",
+                soft_wrap=True,
+            )
     except (
         DatastoreOpenError,
         ParameterResolutionError,
@@ -371,6 +415,10 @@ def render_cmd(
         ValueError,
     ) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
+        if isinstance(exc, ParameterResolutionError) and "no data variables" in str(exc):
+            hint = _group_hint(source, store_opts)
+            if hint:
+                err_console.print(f"[yellow]{hint}[/yellow]", soft_wrap=True)
         raise typer.Exit(code=1) from exc
 
 

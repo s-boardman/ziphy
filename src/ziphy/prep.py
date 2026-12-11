@@ -57,11 +57,17 @@ class DatasetInspection:
 def inspect_dataset(ds: xr.Dataset, source_label: str, backend: str) -> DatasetInspection:
     """Extract temporal bounds, realization dims, and CF/WMO variable summaries."""
     time_summaries: list[TimeDimSummary] = []
+    # Labels only need coordinates; indexing the data variables would rebuild every dask
+    # graph (minutes on stores with millions of chunks).
+    coords_only = ds.coords.to_dataset()
     for tdim in detect_time_dims(ds):
         size = ds.sizes[tdim]
         if size > 0:
-            edge_ds = ds.isel({tdim: [0, size - 1]}) if size > 1 else ds.isel({tdim: [0]})
-            labels = format_time_labels(edge_ds, tdim)
+            edges = [0, size - 1] if size > 1 else [0]
+            if tdim in coords_only.dims:
+                labels = format_time_labels(coords_only.isel({tdim: edges}), tdim)
+            else:
+                labels = [f"{tdim}={i}" for i in edges]
             start_lbl = labels[0]
             end_lbl = labels[-1]
         else:
@@ -70,8 +76,13 @@ def inspect_dataset(ds: xr.Dataset, source_label: str, backend: str) -> DatasetI
             TimeDimSummary(name=tdim, size=size, start_label=start_lbl, end_label=end_lbl)
         )
 
-    var_list = list(ds.data_vars.values())
-    real_dim = detect_realization_dim(ds, var_list) if var_list else None
+    # The dataset has an ensemble dimension if any variable has one. Checking all variables
+    # together would let bookkeeping variables (grid mapping, model version) or static
+    # fields (orography) hide it.
+    real_dim = next(
+        (dim for da in ds.data_vars.values() if (dim := detect_realization_dim(ds, [da]))),
+        None,
+    )
     real_count = ds.sizes[real_dim] if real_dim else None
 
     var_summaries: list[VariableSummary] = []
@@ -116,7 +127,8 @@ def downsample_spatial(
 
     ny = da.sizes[y_dim]
     nx = da.sizes[x_dim]
-    if coarsen is not None and coarsen > 1:
+    if coarsen is not None and coarsen >= 1:
+        # An explicit stride (including 1 = full resolution) overrides auto-downsampling.
         step_y = coarsen
         step_x = coarsen
     else:
@@ -135,9 +147,12 @@ def compute_color_bounds(
     vmax: float | None = None,
     robust: bool = False,
     sample_frames: int = 8,
+    center_zero: bool = False,
 ) -> tuple[float, float]:
     """Compute global (vmin, vmax) across sampled frames to avoid GIF color flickering."""
     if vmin is not None and vmax is not None:
+        if vmin >= vmax:
+            raise ValueError(f"--vmin ({vmin}) must be less than --vmax ({vmax}).")
         return float(vmin), float(vmax)
 
     n_time = da.sizes[time_dim]
@@ -150,7 +165,12 @@ def compute_color_bounds(
     arr = np.asarray(sample.compute().values, dtype=np.float64)
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
-        return (0.0 if vmin is None else float(vmin), 1.0 if vmax is None else float(vmax))
+        # No data to range over: honour the one bound given and use a unit-width scale.
+        if vmin is not None:
+            return float(vmin), float(vmin) + 1.0
+        if vmax is not None:
+            return float(vmax) - 1.0, float(vmax)
+        return 0.0, 1.0
 
     if robust:
         lo, hi = np.percentile(finite, [2.0, 98.0])
@@ -159,8 +179,20 @@ def compute_color_bounds(
 
     final_lo = float(vmin) if vmin is not None else float(lo)
     final_hi = float(vmax) if vmax is not None else float(hi)
+    if vmin is not None and final_lo > final_hi:
+        raise ValueError(
+            f"--vmin {vmin} is not below the data maximum ({final_hi:g}); set --vmax as well."
+        )
+    if vmax is not None and final_lo > final_hi:
+        raise ValueError(
+            f"--vmax {vmax} is not above the data minimum ({final_lo:g}); set --vmin as well."
+        )
     if final_lo == final_hi:
         final_hi = final_lo + 1.0
+    if center_zero and vmin is None and vmax is None and final_lo < 0.0 < final_hi:
+        # Diverging colourmap on signed data: put the neutral colour at zero.
+        half_range = max(-final_lo, final_hi)
+        return -half_range, half_range
     return final_lo, final_hi
 
 

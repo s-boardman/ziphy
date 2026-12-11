@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -121,6 +122,13 @@ def _apply_initial_selectors(
             raise CoordinateResolutionError(
                 f"--isel dimension(s) {missing} not found in dataset dims {list(out.dims)}."
             )
+        for dim, idx in valid_isel.items():
+            size = out.sizes[dim]
+            if not -size <= idx < size:
+                raise CoordinateResolutionError(
+                    f"--isel {dim}={idx} is out of range: '{dim}' has size {size} "
+                    f"(valid indices {-size}..{size - 1})."
+                )
         out = out.isel(valid_isel)
     if sel:
         valid_sel = {k: v for k, v in sel.items() if k in out.dims or k in out.coords}
@@ -203,13 +211,48 @@ def detect_realization_dim(ds: xr.Dataset, arrays: list[xr.DataArray]) -> str | 
     return None
 
 
+_TIMEDELTA_UNITS = {
+    "d": "D",
+    "day": "D",
+    "days": "D",
+    "h": "h",
+    "hr": "h",
+    "hrs": "h",
+    "hour": "h",
+    "hours": "h",
+    "min": "min",
+    "minute": "min",
+    "minutes": "min",
+    "s": "s",
+    "sec": "s",
+    "second": "s",
+    "seconds": "s",
+}
+
+
+def _as_timedelta_coord(coord: xr.DataArray) -> xr.DataArray | None:
+    """Return a numeric lead-time coordinate (e.g. int hours) as timedelta64, else None.
+
+    Recent xarray versions leave `forecast_period` stored as integers with `units: hours`
+    undecoded, so it would otherwise be treated as a plain number.
+    """
+    if np.issubdtype(coord.dtype, np.timedelta64):
+        return coord
+    if not np.issubdtype(coord.dtype, np.number):
+        return None
+    unit = _TIMEDELTA_UNITS.get(str(coord.attrs.get("units", "")).strip().lower())
+    if unit is None:
+        return None
+    return coord.copy(data=pd.to_timedelta(np.asarray(coord.values), unit=unit).values)
+
+
 def _resolve_valid_time_coord(ds: xr.Dataset, time_dim: str) -> xr.DataArray | None:
     if "valid_time" in ds.coords and ds.coords["valid_time"].dims == (time_dim,):
         return ds.coords["valid_time"]
     if time_dim not in ds.coords:
         return None
-    lead_coord = ds.coords[time_dim]
-    if not np.issubdtype(lead_coord.dtype, np.timedelta64):
+    lead_coord = _as_timedelta_coord(ds.coords[time_dim])
+    if lead_coord is None:
         return None
     for init_name in ("init_time", "forecast_reference_time", "time"):
         if init_name in ds.coords and init_name != time_dim:
@@ -285,6 +328,36 @@ def _is_duration_expr(text: str | None) -> bool:
     return bool(text and _DURATION_RE.match(text.strip()))
 
 
+# Unit spellings accepted by _DURATION_RE that pandas does not understand.
+_PANDAS_DURATION_UNITS = {
+    "hrs": "h",
+    "hr": "h",
+    "d": "D",
+    "w": "W",
+    "wk": "W",
+    "wks": "W",
+    "week": "W",
+    "weeks": "W",
+}
+
+
+def _parse_duration(text: str) -> pd.Timedelta:
+    match = re.match(r"^\s*\+?\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z]+)\s*$", text)
+    if match:
+        number, unit = match.groups()
+        unit = _PANDAS_DURATION_UNITS.get(unit.lower(), unit)
+        return pd.Timedelta(float(number), unit=unit)
+    return pd.Timedelta(text.strip().lstrip("+"))
+
+
+def _is_plain_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
 def filter_time_range(
     ds: xr.Dataset,
     time_dim: str,
@@ -312,15 +385,32 @@ def filter_time_range(
     else:
         coord = ds.coords[time_dim]
         values = coord.values
+        td_coord = _as_timedelta_coord(coord)
 
-        if np.issubdtype(coord.dtype, np.timedelta64):
-            if _is_duration_expr(start_date) or _is_duration_expr(end_date):
-                td_vals = pd.to_timedelta(values)
+        bounds = [b for b in (start_date, end_date) if b]
+        n_durations = sum(_is_duration_expr(b) for b in bounds)
+        if 0 < n_durations < len(bounds):
+            raise CoordinateResolutionError(
+                f"Date range bounds ({start_date} to {end_date}) mix a duration and a date; "
+                "use both durations or both dates."
+            )
+
+        if np.issubdtype(coord.dtype, np.number) and all(_is_plain_number(b) for b in bounds):
+            # Bare numbers on a numeric axis are read in the axis' own units (e.g. hours).
+            mask = np.ones(len(values), dtype=bool)
+            if start_date:
+                mask &= values >= float(start_date)
+            if end_date:
+                mask &= values <= float(end_date)
+            indices = np.flatnonzero(mask)
+        elif td_coord is not None:
+            if n_durations:
+                td_vals = pd.to_timedelta(td_coord.values)
                 mask = np.ones(len(td_vals), dtype=bool)
                 if start_date:
-                    mask &= td_vals >= pd.Timedelta(start_date.strip().lstrip("+"))
+                    mask &= td_vals >= _parse_duration(start_date)
                 if end_date:
-                    mask &= td_vals <= pd.Timedelta(end_date.strip().lstrip("+"))
+                    mask &= td_vals <= _parse_duration(end_date)
                 indices = np.flatnonzero(mask)
             else:
                 valid_coord = _resolve_valid_time_coord(ds, time_dim)
@@ -334,13 +424,11 @@ def filter_time_range(
                 indices = _filter_datetime_values(
                     valid_coord.values, start_date, end_date, time_dim
                 )
-        elif np.issubdtype(coord.dtype, np.number):
-            mask = np.ones(len(values), dtype=bool)
-            if start_date is not None:
-                mask &= values >= float(start_date)
-            if end_date is not None:
-                mask &= values <= float(end_date)
-            indices = np.flatnonzero(mask)
+        elif n_durations:
+            raise CoordinateResolutionError(
+                f"'{bounds[0]}' is a duration, but '{time_dim}' is a date axis. Use dates, "
+                "or animate a lead-time axis (e.g. -t lead_time) to use durations."
+            )
         else:
             indices = _filter_datetime_values(values, start_date, end_date, time_dim)
 
@@ -366,10 +454,11 @@ def format_time_labels(ds_subset: xr.Dataset, time_dim: str) -> list[str]:
 
     coord = ds_subset.coords[time_dim]
     values = coord.values
+    td_coord = _as_timedelta_coord(coord)
 
-    if np.issubdtype(coord.dtype, np.timedelta64):
+    if td_coord is not None:
         valid_coord = _resolve_valid_time_coord(ds_subset, time_dim)
-        td_strs = [_format_timedelta(v) for v in pd.to_timedelta(values)]
+        td_strs = [_format_timedelta(v) for v in pd.to_timedelta(td_coord.values)]
         if valid_coord is not None:
             dt_strs = [_format_datetime_val(v) for v in valid_coord.values]
             return [f"{dt} ({td})" for dt, td in zip(dt_strs, td_strs, strict=True)]
@@ -381,6 +470,49 @@ def format_time_labels(ds_subset: xr.Dataset, time_dim: str) -> list[str]:
         return [_format_datetime_val(v) for v in values]
 
     return [str(v) for v in values]
+
+
+_RUN_TIME_NAMES = ("forecast_reference_time", "init_time", "reference_time")
+
+
+def describe_fixed_coords(
+    da: xr.DataArray,
+    time_dim: str,
+    pinned_dims: Collection[str] | None = None,
+) -> str:
+    """Describe the scalar (pinned) coordinates of a frame, e.g. run time, level, member.
+
+    Pass the source dataset's dimension names as ``pinned_dims`` to list only dimensions
+    that were selected down to one value, skipping auxiliary scalar coordinates.
+    Returns e.g. "Run 2023-01-31 18:00Z · pressure 85000 Pa · member 0", or "" if none.
+    """
+    parts: list[str] = []
+    for name, coord in da.coords.items():
+        name = str(name)
+        if pinned_dims is not None and name not in pinned_dims:
+            continue
+        # valid_time is already in the frame label.
+        if coord.ndim != 0 or name in (time_dim, "valid_time"):
+            continue
+        value = coord.values[()]
+        if name in _RUN_TIME_NAMES:
+            parts.insert(0, f"Run {_format_datetime_val(value)}")
+            continue
+        if np.issubdtype(coord.dtype, np.datetime64):
+            text = _format_datetime_val(value)
+        elif np.issubdtype(coord.dtype, np.number):
+            text = f"{float(value):g}" if np.issubdtype(coord.dtype, np.floating) else str(value)
+        else:
+            text = str(value)
+        is_member = name in _REALIZATION_CANDIDATES or (
+            str(coord.attrs.get("standard_name", "")).lower() == "realization"
+        )
+        units = str(coord.attrs.get("units", "")).strip()
+        label = "member" if is_member else name
+        if units and units != "1" and not is_member:
+            text = f"{text} {units}"
+        parts.append(f"{label} {text}")
+    return " · ".join(parts)
 
 
 def _format_timedelta(td: pd.Timedelta) -> str:
@@ -434,26 +566,41 @@ def detect_spatial_dims(da: xr.DataArray) -> tuple[str, str]:
     return y_dim, x_dim
 
 
+def _realization_index(da: xr.DataArray, realization_dim: str, member: str | int) -> int:
+    """Position of a realization given by label (or by position if there is no coordinate)."""
+    if realization_dim in da.coords:
+        labels = da.coords[realization_dim].values.tolist()
+        coerced = _coerce_scalar(str(member)) if isinstance(member, str) else member
+        if coerced in labels:
+            return labels.index(coerced)
+        as_text = [str(v) for v in labels]
+        if str(member) in as_text:
+            return as_text.index(str(member))
+        # Never fall back to a position here: with members numbered 1..N, "0" would
+        # silently select member 1.
+        raise CoordinateResolutionError(
+            f"Realization '{member}' not found in '{realization_dim}'. Available: {labels}"
+        )
+    try:
+        idx = int(member)
+    except (ValueError, TypeError) as exc:
+        raise CoordinateResolutionError(
+            f"Realization '{member}' is not a valid position in '{realization_dim}'."
+        ) from exc
+    if not -da.sizes[realization_dim] <= idx < da.sizes[realization_dim]:
+        raise CoordinateResolutionError(
+            f"Realization position {idx} is out of range for '{realization_dim}' "
+            f"(size {da.sizes[realization_dim]})."
+        )
+    return idx
+
+
 def _select_realization_member(
     da: xr.DataArray,
     realization_dim: str,
     member: str | int,
 ) -> xr.DataArray:
-    if realization_dim in da.coords:
-        coord_vals = da.coords[realization_dim].values
-        coerced = _coerce_scalar(str(member)) if isinstance(member, str) else member
-        if coerced in coord_vals:
-            return da.sel({realization_dim: coerced})
-        if str(member) in [str(v) for v in coord_vals]:
-            idx = [str(v) for v in coord_vals].index(str(member))
-            return da.isel({realization_dim: idx})
-    try:
-        idx = int(member)
-        return da.isel({realization_dim: idx})
-    except (ValueError, TypeError, IndexError) as exc:
-        raise CoordinateResolutionError(
-            f"Realization '{member}' not found in '{realization_dim}'."
-        ) from exc
+    return da.isel({realization_dim: _realization_index(da, realization_dim, member)})
 
 
 def _reduce_realizations(da: xr.DataArray, realization_dim: str, op: ReduceOp) -> xr.DataArray:
@@ -533,6 +680,19 @@ def prepare_selection(
             f"Specified realization dimension '{spec.realization_dim}' not found on all variables."
         )
 
+    ensemble_options = {
+        "--realization": spec.realization,
+        "--reduce": spec.reduce,
+        "--realizations": spec.realizations,
+        "--max-realizations": spec.max_realizations,
+    }
+    used = [name for name, value in ensemble_options.items() if value is not None]
+    if realization_dim is None and used:
+        raise CoordinateResolutionError(
+            f"{', '.join(used)} given, but the selected data has no ensemble/realization "
+            "dimension. Use --realization-dim to name it if it was not detected."
+        )
+
     mode: PlotMode = "multi_param"
     if realization_dim is not None:
         if spec.realization is not None and spec.reduce is not None:
@@ -555,17 +715,9 @@ def prepare_selection(
         else:
             mode = "ensemble_grid"
             if spec.realizations:
-                idxs = []
-                coord_vals = (
-                    arrays[0].coords[realization_dim].values
-                    if realization_dim in arrays[0].coords
-                    else None
-                )
-                for r in spec.realizations:
-                    if coord_vals is not None and _coerce_scalar(str(r)) in coord_vals:
-                        idxs.append(list(coord_vals).index(_coerce_scalar(str(r))))
-                    else:
-                        idxs.append(int(r))
+                idxs = [
+                    _realization_index(arrays[0], realization_dim, r) for r in spec.realizations
+                ]
                 arrays = [arrays[0].isel({realization_dim: idxs})]
             elif spec.max_realizations is not None:
                 arrays = [arrays[0].isel({realization_dim: slice(0, spec.max_realizations)})]

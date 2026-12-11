@@ -135,3 +135,74 @@ def test_open_http_zarr_missing_root_reports_clear_error(monkeypatch: pytest.Mon
 
     with pytest.raises(DatastoreOpenError, match="no Zarr metadata found at URL"):
         open_datastore("https://data.dynamical.org/noaa/gefs/0p25deg.zarr")
+
+
+def test_sharded_store_uses_inner_chunks(sharded_zarr_path: Path) -> None:
+    ds = open_datastore(sharded_zarr_path, StoreOptions(group="multi_level/pressure")).dataset
+    # One dask chunk per inner Zarr chunk, so reading one 2D field decodes one chunk, not the shard.
+    assert ds.air_temperature.data.chunksize == (1, 1, 1, 1, 12, 16)
+
+
+def test_unsharded_store_chunks_unchanged(surface_zarr_v3_path: Path) -> None:
+    ds = open_datastore(surface_zarr_v3_path).dataset
+    reference = xr.open_zarr(surface_zarr_v3_path, consolidated=False)
+    assert ds.t2m.data.chunksize == reference.t2m.data.chunksize
+
+
+def test_unsharded_variable_in_sharded_group_keeps_its_chunks(tmp_path: Path) -> None:
+    """Only sharded arrays get inner chunks; a plain array alongside them is left alone."""
+    shape = (4, 12, 16)
+    dims = ("time", "y", "x")
+    ds = xr.Dataset(
+        {
+            "sharded": (dims, np.zeros(shape, "float32")),
+            "plain": (dims, np.zeros(shape, "float32")),
+        }
+    )
+    path = tmp_path / "mixed.zarr"
+    ds.to_zarr(
+        path,
+        zarr_format=3,
+        consolidated=False,
+        encoding={
+            "sharded": {"shards": (4, 12, 16), "chunks": (1, 6, 8)},
+            "plain": {"chunks": (2, 12, 16)},
+        },
+    )
+    opened = open_datastore(path).dataset
+    assert opened.sharded.data.chunksize == (1, 6, 8)
+    assert opened.plain.data.chunksize == (2, 12, 16)
+
+
+def test_sharded_store_open_does_not_warn_about_chunks(sharded_zarr_path: Path) -> None:
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        open_datastore(sharded_zarr_path, StoreOptions(group="multi_level/pressure"))
+    assert not [w for w in caught if "separate the stored chunks" in str(w.message)]
+
+
+def test_find_array_groups_nested(sharded_zarr_path: Path) -> None:
+    from ziphy.store import find_array_groups
+
+    assert find_array_groups(str(sharded_zarr_path), StoreOptions()) == ["multi_level/pressure"]
+
+
+def test_find_array_groups_flat(surface_zarr_v3_path: Path) -> None:
+    from ziphy.store import find_array_groups
+
+    assert find_array_groups(str(surface_zarr_v3_path), StoreOptions()) == [""]
+
+
+def test_anonymous_credentials_for_gcs_virtual_chunks() -> None:
+    """Virtual Icechunk stores whose chunks live on GCS (e.g. ECMWF open data) must open
+    anonymously with --anon."""
+    from types import SimpleNamespace
+
+    from ziphy.store import _default_virtual_credentials
+
+    repo = SimpleNamespace(
+        config=SimpleNamespace(virtual_chunk_containers={"gs://ecmwf-open-data/": None})
+    )
+    assert _default_virtual_credentials(repo, StoreOptions(anon=True)) is not None

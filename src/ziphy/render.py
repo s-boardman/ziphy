@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import cartopy.feature as cfeature
+import dask
 import numpy as np
 import xarray as xr
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -17,6 +18,7 @@ from ziphy.coords import (
     PlotMode,
     ReduceOp,
     SelectionSpec,
+    describe_fixed_coords,
     detect_spatial_dims,
     prepare_selection,
 )
@@ -83,6 +85,7 @@ class RenderResult:
     realization_dim: str | None
     n_panels: int
     file_size_bytes: int
+    clipped_frames: int = 0
 
 
 @dataclass
@@ -99,6 +102,26 @@ class _PanelArtist:
     vmin: float
     vmax: float
     zorder: int = 1
+
+
+_DIVERGING_CMAPS = {
+    "RdBu",
+    "coolwarm",
+    "bwr",
+    "seismic",
+    "BrBG",
+    "PuOr",
+    "PRGn",
+    "PiYG",
+    "RdGy",
+    "RdYlBu",
+    "RdYlGn",
+    "Spectral",
+}
+
+
+def _is_diverging(cmap: str) -> bool:
+    return cmap.removesuffix("_r") in _DIVERGING_CMAPS
 
 
 def _extract_2d_values(da_frame: xr.DataArray, y_dim: str, x_dim: str) -> np.ndarray:
@@ -189,6 +212,18 @@ def _update_panel(panel: _PanelArtist, data: np.ndarray) -> None:
     panel.mesh = new_mesh
 
 
+def _panel_exceeds_bounds(panel: _PanelArtist, check_low: bool, check_high: bool) -> bool:
+    """True if the panel's current data falls outside its colour range on a checked side."""
+    values = np.ma.masked_invalid(np.ma.asarray(panel.mesh.get_array(), dtype=np.float64))
+    if values.count() == 0:
+        return False
+    # Frames are drawn as float32 while bounds come from the source dtype (often float64):
+    # compare at float32 precision so rounding at the extremes is not reported as clipping.
+    vmin, vmax = np.float32(panel.vmin), np.float32(panel.vmax)
+    values = values.astype(np.float32)
+    return bool((check_low and values.min() < vmin) or (check_high and values.max() > vmax))
+
+
 def _param_label(rp: ResolvedParam) -> str:
     parts = [rp.display_name]
     if rp.wmo_id:
@@ -231,6 +266,7 @@ def _build_ensemble_figure(
         vmin=config.vmin,
         vmax=config.vmax,
         robust=config.robust,
+        center_zero=config.cmap is None and _is_diverging(cmap),
     )
     x_vals, y_vals = _extract_xy_coords(da, y_dim, x_dim, proj_spec.coord_scale)
 
@@ -251,7 +287,7 @@ def _build_ensemble_figure(
     panels: list[_PanelArtist] = []
     compact = n_members > 4
 
-    first_time_slice = da.isel({time_dim: 0})
+    first_time_slice = da.isel({time_dim: 0}).compute()  # load all members in one read
     for idx in range(n_members):
         ax = flat_axes[idx]
         frame_2d = _extract_2d_values(first_time_slice.isel({realization_dim: idx}), y_dim, x_dim)
@@ -309,17 +345,18 @@ def _build_multi_param_figure(
         ax_kwargs = {"projection": proj_spec.map_crs} if proj_spec.use_cartopy else {}
         ax = fig.add_subplot(nrows, ncols, idx + 1, **ax_kwargs)
 
-        cmap = (
-            config.cmaps[idx]
-            if config.cmaps and idx < len(config.cmaps)
-            else (config.cmap or rp.default_cmap)
+        explicit_cmap = (
+            config.cmaps[idx] if config.cmaps and idx < len(config.cmaps) else config.cmap
         )
+        cmap = explicit_cmap or rp.default_cmap
         vmin, vmax = compute_color_bounds(
             da,
             time_dim=time_dim,
             vmin=config.vmin,
             vmax=config.vmax,
             robust=config.robust,
+            # Centring belongs to the default colourmap; an explicit choice keeps the data range.
+            center_zero=explicit_cmap is None and _is_diverging(cmap),
         )
         x_vals, y_vals = _extract_xy_coords(da, y_dim, x_dim, proj_spec.coord_scale)
         frame_2d = _extract_2d_values(da.isel({time_dim: 0}), y_dim, x_dim)
@@ -418,21 +455,49 @@ def create_gif(
             time_dim,
             config,
         )
-        header_prefix = config.title or ""
+        single = _param_label(resolved_params[0]) if len(resolved_params) == 1 else ""
+        header_prefix = config.title or single
+
+    # Second title line: what every frame was pinned to (run, level, member, reduction).
+    fixed = [describe_fixed_coords(arrays[0], time_dim, pinned_dims={str(d) for d in ds.dims})]
+    if config.reduce is not None:
+        fixed.append(f"ensemble {config.reduce}")
+    fixed_line = " · ".join(part for part in fixed if part)
 
     n_frames = len(time_labels)
+    # Auto colour bounds come from a sample of frames, so unsampled frames can exceed them.
+    # --robust clips by design and explicit bounds are the user's choice, so only check
+    # the automatically chosen side(s).
+    check_low = config.vmin is None and not config.robust
+    check_high = config.vmax is None and not config.robust
+    clipped_frames = 0
     frames = []
     for t_idx, t_label in enumerate(time_labels):
         if t_idx > 0:
-            for panel, p_da in zip(panels, panel_arrays, strict=True):
-                frame_2d = _extract_2d_values(
-                    p_da.isel({time_dim: t_idx}), panel.y_dim, panel.x_dim
+            if mode == "ensemble_grid":
+                # Load every member of the frame in one read, then split in memory: members
+                # usually share chunks, which per-member reads would decode once per member.
+                frame_all = arrays[0].isel({time_dim: t_idx}).compute()
+                frame_slices = [
+                    frame_all.isel({realization_dim: i}) for i in range(len(panel_arrays))
+                ]
+            else:
+                # Different variables: one compute so dask can read them concurrently.
+                frame_slices = dask.compute(
+                    *[p_da.isel({time_dim: t_idx}) for p_da in panel_arrays]
                 )
-                _update_panel(panel, frame_2d)
+            for panel, frame_da in zip(panels, frame_slices, strict=True):
+                _update_panel(panel, _extract_2d_values(frame_da, panel.y_dim, panel.x_dim))
+        if (check_low or check_high) and any(
+            _panel_exceeds_bounds(panel, check_low, check_high) for panel in panels
+        ):
+            clipped_frames += 1
 
         suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
-        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold")
-        frames.append(figure_to_quantized_frame(fig))
+        if fixed_line:
+            suptitle = f"{suptitle}\n{fixed_line}"
+        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", wrap=True)
+        frames.append(figure_to_quantized_frame(fig, palette=frames[0] if frames else None))
         if on_frame is not None:
             on_frame(t_idx + 1, n_frames)
 
@@ -453,4 +518,5 @@ def create_gif(
         realization_dim=realization_dim,
         n_panels=len(panels),
         file_size_bytes=out_path.stat().st_size,
+        clipped_frames=clipped_frames,
     )

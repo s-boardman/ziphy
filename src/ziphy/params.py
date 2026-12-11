@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 
 import cf_xarray  # noqa: F401 - registers .cf accessor on xarray objects
+import numpy as np
 import xarray as xr
 
 _TRIPLET_RE = re.compile(r"^\s*(\d+)\s*[-.:]\s*(\d+)\s*[-.:]\s*(\d+)\s*$")
@@ -67,7 +68,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("air_temperature",),
         short_names=("t2m", "2t", "tas", "temp_2m", "t_2m", "tmp2m", "temperature_2m"),
         display_name="2m Air Temperature",
-        default_cmap="RdYlBu_r",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("130",),
@@ -75,7 +76,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("air_temperature",),
         short_names=("t", "ta", "temp", "air_temperature"),
         display_name="Air Temperature",
-        default_cmap="RdYlBu_r",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("168",),
@@ -83,7 +84,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("dew_point_temperature",),
         short_names=("d2m", "2d", "tdps", "dpt2m"),
         display_name="2m Dew Point Temperature",
-        default_cmap="RdYlBu_r",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("151",),
@@ -183,7 +184,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("geopotential",),
         short_names=("z", "geopotential"),
         display_name="Geopotential",
-        default_cmap="coolwarm",
+        default_cmap="viridis",
     ),
     MeteoParamEntry(
         param_ids=("156",),
@@ -191,7 +192,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("geopotential_height",),
         short_names=("gh", "zg", "hgt"),
         display_name="Geopotential Height",
-        default_cmap="coolwarm",
+        default_cmap="viridis",
     ),
     MeteoParamEntry(
         param_ids=("133",),
@@ -231,7 +232,7 @@ METEO_PARAM_REGISTRY: tuple[MeteoParamEntry, ...] = (
         standard_names=("sea_surface_temperature",),
         short_names=("sst", "tos"),
         display_name="Sea Surface Temperature",
-        default_cmap="turbo",
+        default_cmap="inferno",
     ),
     MeteoParamEntry(
         param_ids=("31",),
@@ -309,15 +310,25 @@ def _extract_var_triplet(da: xr.DataArray) -> str | None:
     return None
 
 
+def _id_text(val: object) -> str:
+    """Text form of an ID attribute; whole-number floats (167.0) become "167"."""
+    if isinstance(val, float | np.floating) and float(val).is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
 def _extract_var_wmo_id(da: xr.DataArray) -> str | None:
     for key in _WMO_ID_ATTRS:
         val = da.attrs.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
+        if val is not None and _id_text(val):
+            return _id_text(val)
     return _extract_var_triplet(da)
 
 
-def _infer_registry_entry(da: xr.DataArray, var_name: str) -> MeteoParamEntry | None:
+def _infer_registry_entry(da: xr.DataArray, var_name: str) -> tuple[MeteoParamEntry | None, bool]:
+    """Registry entry for a variable, and whether it matched by ID/short name (True) or by
+    CF standard_name alone (False). A standard_name does not identify the level, so a
+    standard_name-only match must not supply level-specific labels or IDs."""
     wmo_id = _extract_var_wmo_id(da)
     std_name = str(da.attrs.get("standard_name", "")).strip().lower()
     short_attr = str(da.attrs.get("short_name", da.attrs.get("GRIB_shortName", ""))).strip().lower()
@@ -325,36 +336,38 @@ def _infer_registry_entry(da: xr.DataArray, var_name: str) -> MeteoParamEntry | 
 
     for entry in METEO_PARAM_REGISTRY:
         if wmo_id and wmo_id in entry.param_ids:
-            return entry
+            return entry, True
     for entry in METEO_PARAM_REGISTRY:
         short_set = {s.lower() for s in entry.short_names}
         if var_lower in short_set or (short_attr and short_attr in short_set):
-            return entry
+            return entry, True
     if std_name:
         for entry in METEO_PARAM_REGISTRY:
             if std_name in {s.lower() for s in entry.standard_names}:
-                return entry
-    return None
+                return entry, False
+    return None, False
 
 
 def describe_var_metadata(ds: xr.Dataset, var_name: str) -> dict[str, str | None]:
     """Return CF standard_name, WMO/GRIB ID, units, and display_name for a variable."""
     da = ds[var_name]
-    entry = _infer_registry_entry(da, var_name)
+    entry, specific = _infer_registry_entry(da, var_name)
+    # Labels and IDs only from a specific match; the colourmap only depends on the quantity.
+    labelling_entry = entry if specific else None
     standard_name = da.attrs.get("standard_name") or da.attrs.get("GRIB_cfName")
-    if standard_name is None and entry and entry.standard_names:
-        standard_name = entry.standard_names[0]
+    if standard_name is None and labelling_entry and labelling_entry.standard_names:
+        standard_name = labelling_entry.standard_names[0]
     wmo_id = _extract_var_wmo_id(da)
-    if wmo_id is None and entry:
+    if wmo_id is None and labelling_entry:
         wmo_id = (
-            entry.param_ids[0]
-            if entry.param_ids
-            else (entry.triplets[0] if entry.triplets else None)
+            labelling_entry.param_ids[0]
+            if labelling_entry.param_ids
+            else (labelling_entry.triplets[0] if labelling_entry.triplets else None)
         )
     units = da.attrs.get("units") or da.attrs.get("GRIB_units")
     display_name = (
         da.attrs.get("long_name")
-        or (entry.display_name if entry else None)
+        or (labelling_entry.display_name if labelling_entry else None)
         or (str(standard_name).replace("_", " ").title() if standard_name else var_name)
     )
     return {
@@ -403,7 +416,7 @@ def _match_by_dataset_attrs(ds: xr.Dataset, query: str) -> tuple[list[str], str]
         matches = [
             name
             for name, da in ds.data_vars.items()
-            if any(str(da.attrs.get(k, "")).strip() == q_stripped for k in _WMO_ID_ATTRS)
+            if any(_id_text(da.attrs.get(k, "")) == q_stripped for k in _WMO_ID_ATTRS)
         ]
         if matches:
             return [str(m) for m in matches], "wmo_id attribute"
@@ -435,7 +448,9 @@ def _match_by_cf_xarray(ds: xr.Dataset, query: str) -> list[str]:
     return []
 
 
-def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
+def _match_by_registry(ds: xr.Dataset, query: str) -> tuple[list[str], bool]:
+    """Variables matching a query via the registry, and whether the match is specific
+    (variable name, short name, ID or triplet) rather than via CF standard_name only."""
     q_stripped = query.strip()
     q_lower = q_stripped.lower()
     triplet = _normalize_triplet(q_stripped)
@@ -453,7 +468,7 @@ def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
             matching_entries.append(entry)
 
     if not matching_entries:
-        return []
+        return [], False
 
     specific_matches: list[str] = []
     std_matches: list[str] = []
@@ -481,7 +496,9 @@ def _match_by_registry(ds: xr.Dataset, query: str) -> list[str]:
                 break
             if var_std in std_set and var_str not in std_matches:
                 std_matches.append(var_str)
-    return specific_matches if specific_matches else std_matches
+    if specific_matches:
+        return specific_matches, True
+    return std_matches, False
 
 
 def resolve_param(ds: xr.Dataset, query: str) -> ResolvedParam:
@@ -516,9 +533,13 @@ def resolve_param(ds: xr.Dataset, query: str) -> ResolvedParam:
         return _build_resolved(ds, cf_matches[0], query, "cf_xarray")
 
     # 5. Built-in WMO <-> CF registry crosswalk
-    reg_matches = _match_by_registry(ds, query)
+    reg_matches, specific = _match_by_registry(ds, query)
     if len(reg_matches) == 1:
-        return _build_resolved(ds, reg_matches[0], query, "WMO/CF registry crosswalk")
+        reason = "WMO/CF registry crosswalk"
+        if not specific and (_INT_RE.match(query) or _normalize_triplet(query)):
+            # e.g. `-p 167` (2 m temperature) matching any `air_temperature` variable.
+            reason += " via standard_name only (level not verified)"
+        return _build_resolved(ds, reg_matches[0], query, reason)
     if len(reg_matches) > 1:
         raise ParameterResolutionError(
             f"Parameter '{query}' is ambiguous across dataset variables:\n"
