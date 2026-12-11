@@ -140,7 +140,7 @@ def downsample_spatial(
     return da.isel({y_dim: slice(None, None, step_y), x_dim: slice(None, None, step_x)})
 
 
-def compute_color_bounds(
+def compute_color_bounds_and_first_frame(
     da: xr.DataArray,
     time_dim: str,
     vmin: float | None = None,
@@ -148,12 +148,16 @@ def compute_color_bounds(
     robust: bool = False,
     sample_frames: int = 8,
     center_zero: bool = False,
-) -> tuple[float, float]:
-    """Compute global (vmin, vmax) across sampled frames to avoid GIF color flickering."""
+) -> tuple[float, float, xr.DataArray | None]:
+    """Compute global (vmin, vmax) across sampled frames and return frame 0 if computed.
+
+    Returning the already-computed first frame lets callers avoid fetching ``time_dim=0``
+    a second time when building the initial figure.
+    """
     if vmin is not None and vmax is not None:
         if vmin >= vmax:
             raise ValueError(f"--vmin ({vmin}) must be less than --vmax ({vmax}).")
-        return float(vmin), float(vmax)
+        return float(vmin), float(vmax), None
 
     n_time = da.sizes[time_dim]
     if n_time <= sample_frames:
@@ -162,15 +166,18 @@ def compute_color_bounds(
         idx = np.linspace(0, n_time - 1, sample_frames, dtype=int)
         sample = da.isel({time_dim: np.unique(idx)})
 
-    arr = np.asarray(sample.compute().values, dtype=np.float64)
+    computed_sample = sample.compute()
+    first_frame = computed_sample.isel({time_dim: 0}) if n_time > 0 else None
+
+    arr = np.asarray(computed_sample.values, dtype=np.float64)
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
         # No data to range over: honour the one bound given and use a unit-width scale.
         if vmin is not None:
-            return float(vmin), float(vmin) + 1.0
+            return float(vmin), float(vmin) + 1.0, first_frame
         if vmax is not None:
-            return float(vmax) - 1.0, float(vmax)
-        return 0.0, 1.0
+            return float(vmax) - 1.0, float(vmax), first_frame
+        return 0.0, 1.0, first_frame
 
     if robust:
         lo, hi = np.percentile(finite, [2.0, 98.0])
@@ -192,8 +199,30 @@ def compute_color_bounds(
     if center_zero and vmin is None and vmax is None and final_lo < 0.0 < final_hi:
         # Diverging colourmap on signed data: put the neutral colour at zero.
         half_range = max(-final_lo, final_hi)
-        return -half_range, half_range
-    return final_lo, final_hi
+        return -half_range, half_range, first_frame
+    return final_lo, final_hi, first_frame
+
+
+def compute_color_bounds(
+    da: xr.DataArray,
+    time_dim: str,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    robust: bool = False,
+    sample_frames: int = 8,
+    center_zero: bool = False,
+) -> tuple[float, float]:
+    """Compute global (vmin, vmax) across sampled frames to avoid GIF color flickering."""
+    lo, hi, _ = compute_color_bounds_and_first_frame(
+        da,
+        time_dim=time_dim,
+        vmin=vmin,
+        vmax=vmax,
+        robust=robust,
+        sample_frames=sample_frames,
+        center_zero=center_zero,
+    )
+    return lo, hi
 
 
 def compute_grid_layout(

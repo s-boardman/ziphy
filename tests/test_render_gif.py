@@ -519,9 +519,10 @@ def test_ensemble_grid_reads_each_chunk_once_per_frame(tmp_path: Path, monkeypat
     )
     # 4 chunks for the colour range + 4 frames x 1 chunk. Per-member reads would be ~4 + 4 x 6.
     assert decodes, "no chunk decodes recorded: the test is not observing reads"
-    # Each of the 4 time chunks holds all 6 members. Colour range: 4 decodes; frames: 4.
+    # Each of the 4 time chunks holds all 6 members. Colour range: 4 decodes; frames 1..3: 3
+    # (frame 0 is reused from the colour-range read).
     # Reading members one by one decodes each chunk 6 times per frame (4 + 6 + 3 x 6 = 28).
-    assert len(decodes) == 2 * n_t
+    assert len(decodes) == 2 * n_t - 1
 
 
 def test_color_bounds_centred_on_zero_for_signed_data() -> None:
@@ -592,3 +593,109 @@ def test_diverging_default_colourmap_is_centred_on_zero(tmp_path: Path, monkeypa
         ds, RenderConfig(params=["u10"], output=tmp_path / "u.gif", projection="none", dpi=40)
     )
     assert clims[0] == (-5.0, 5.0)
+
+
+def test_compute_color_bounds_reuses_first_frame() -> None:
+    import numpy as np
+    import pandas as pd
+    from ziphy.prep import compute_color_bounds_and_first_frame
+
+    da = xr.DataArray(
+        np.arange(24, dtype=np.float32).reshape(4, 2, 3),
+        dims=("time", "lat", "lon"),
+        coords={"time": pd.date_range("2026-01-01", periods=4, freq="h")},
+    )
+    lo, hi, first = compute_color_bounds_and_first_frame(da, "time")
+    assert (lo, hi) == (0.0, 23.0)
+    assert first is not None
+    assert np.array_equal(first.values, da.isel(time=0).values)
+
+    lo2, hi2, first2 = compute_color_bounds_and_first_frame(da, "time", vmin=1.0, vmax=20.0)
+    assert (lo2, hi2) == (1.0, 20.0)
+    assert first2 is None
+
+
+def test_chunked_multibatch_prefetch_renders_all_frames(tmp_path: Path) -> None:
+    import numpy as np
+    import pandas as pd
+    from ziphy.render import _frame_batch_size
+
+    # 36 frames > _MAX_BATCH_FRAMES (32) with time chunk 6 exercises multi-batch prefetching.
+    da = xr.DataArray(
+        np.linspace(270.0, 300.0, 36 * 4 * 5, dtype=np.float32).reshape(36, 4, 5),
+        dims=("time", "lat", "lon"),
+        coords={
+            "time": pd.date_range("2026-01-01", periods=36, freq="h"),
+            "lat": [0.0, 1.0, 2.0, 3.0],
+            "lon": [0.0, 1.0, 2.0, 3.0, 4.0],
+        },
+    ).chunk({"time": 6, "lat": 4, "lon": 5})
+
+    assert _frame_batch_size([da], "time") == 30
+
+    ds = xr.Dataset({"t2m": da})
+    out = tmp_path / "multibatch.gif"
+    res = create_gif(
+        ds,
+        RenderConfig(params=["t2m"], output=out, projection="none", dpi=40, coastlines=False),
+    )
+    assert res.n_frames == 36
+    _assert_valid_gif(out, expected_frames=36)
+
+
+def test_warns_on_unfavourable_chunking(tmp_path: Path) -> None:
+    import warnings
+
+    import numpy as np
+    import pandas as pd
+
+    # 1. Pinned dim chunk > 1 and large time chunk (> 32)
+    da_bad = xr.DataArray(
+        np.zeros((4, 40, 4, 5), dtype=np.float32),
+        dims=("init_time", "lead_time", "lat", "lon"),
+        coords={
+            "init_time": pd.date_range("2026-01-01", periods=4, freq="D"),
+            "lead_time": pd.timedelta_range("0h", periods=40, freq="h"),
+            "lat": [0.0, 1.0, 2.0, 3.0],
+            "lon": [0.0, 1.0, 2.0, 3.0, 4.0],
+        },
+    ).chunk({"init_time": 4, "lead_time": 40, "lat": 4, "lon": 5})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        create_gif(
+            xr.Dataset({"t2m": da_bad}),
+            RenderConfig(
+                params=["t2m"],
+                output=tmp_path / "bad_chunks.gif",
+                time_dim="lead_time",
+                isel={"init_time": 0},
+                max_frames=4,
+                projection="none",
+                dpi=40,
+                coastlines=False,
+            ),
+        )
+    chunk_msgs = [str(w.message) for w in caught if "chunked unfavourably" in str(w.message)]
+    assert len(chunk_msgs) == 1
+    assert "pinned dimension 'init_time' has chunk size 4" in chunk_msgs[0]
+    assert "'lead_time' has 40 steps per chunk" in chunk_msgs[0]
+
+    # 2. Well-chunked store (init_time=1, time=4, single spatial chunk) emits no chunking warning
+    da_good = da_bad.chunk({"init_time": 1, "lead_time": 4, "lat": 4, "lon": 5})
+    with warnings.catch_warnings(record=True) as caught_good:
+        warnings.simplefilter("always")
+        create_gif(
+            xr.Dataset({"t2m": da_good}),
+            RenderConfig(
+                params=["t2m"],
+                output=tmp_path / "good_chunks.gif",
+                time_dim="lead_time",
+                isel={"init_time": 0},
+                max_frames=4,
+                projection="none",
+                dpi=40,
+                coastlines=False,
+            ),
+        )
+    assert not [w for w in caught_good if "chunked unfavourably" in str(w.message)]
