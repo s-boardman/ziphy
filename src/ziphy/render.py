@@ -510,7 +510,7 @@ def _frame_batch_size(arrays: list[xr.DataArray], time_dim: str) -> int:
         if da.chunks is not None and time_dim in da.dims:
             t_axis = da.dims.index(time_dim)
             if da.chunks[t_axis]:
-                time_chunk = max(time_chunk, int(da.chunks[t_axis][0]))
+                time_chunk = math.lcm(time_chunk, int(da.chunks[t_axis][0]))
 
     max_by_mem = max(1, _BATCH_TARGET_BYTES // max(1, bytes_per_frame))
     max_frames = min(_MAX_BATCH_FRAMES, max_by_mem)
