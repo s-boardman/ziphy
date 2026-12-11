@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+import warnings
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,7 @@ import cartopy.feature as cfeature
 import dask
 import numpy as np
 import xarray as xr
+import zarr
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
@@ -19,13 +24,14 @@ from ziphy.coords import (
     ReduceOp,
     SelectionSpec,
     describe_fixed_coords,
+    detect_realization_dim,
     detect_spatial_dims,
     prepare_selection,
 )
 from ziphy.gif import figure_to_quantized_frame, save_gif
 from ziphy.params import ResolvedParam, resolve_params
 from ziphy.prep import (
-    compute_color_bounds,
+    compute_color_bounds_and_first_frame,
     compute_grid_layout,
     downsample_spatial,
 )
@@ -86,6 +92,7 @@ class RenderResult:
     n_panels: int
     file_size_bytes: int
     clipped_frames: int = 0
+    chunking_warnings: tuple[str, ...] = ()
 
 
 @dataclass
@@ -260,7 +267,7 @@ def _build_ensemble_figure(
 
     proj_spec = resolve_projection(ds, da, y_dim, x_dim, config.projection)
     cmap = config.cmap or resolved_param.default_cmap
-    vmin, vmax = compute_color_bounds(
+    vmin, vmax, first_time_slice = compute_color_bounds_and_first_frame(
         da,
         time_dim=time_dim,
         vmin=config.vmin,
@@ -287,7 +294,8 @@ def _build_ensemble_figure(
     panels: list[_PanelArtist] = []
     compact = n_members > 4
 
-    first_time_slice = da.isel({time_dim: 0}).compute()  # load all members in one read
+    if first_time_slice is None:
+        first_time_slice = da.isel({time_dim: 0}).compute()  # load all members in one read
     for idx in range(n_members):
         ax = flat_axes[idx]
         frame_2d = _extract_2d_values(first_time_slice.isel({realization_dim: idx}), y_dim, x_dim)
@@ -349,7 +357,7 @@ def _build_multi_param_figure(
             config.cmaps[idx] if config.cmaps and idx < len(config.cmaps) else config.cmap
         )
         cmap = explicit_cmap or rp.default_cmap
-        vmin, vmax = compute_color_bounds(
+        vmin, vmax, first_frame = compute_color_bounds_and_first_frame(
             da,
             time_dim=time_dim,
             vmin=config.vmin,
@@ -359,7 +367,11 @@ def _build_multi_param_figure(
             center_zero=explicit_cmap is None and _is_diverging(cmap),
         )
         x_vals, y_vals = _extract_xy_coords(da, y_dim, x_dim, proj_spec.coord_scale)
-        frame_2d = _extract_2d_values(da.isel({time_dim: 0}), y_dim, x_dim)
+        frame_2d = _extract_2d_values(
+            first_frame if first_frame is not None else da.isel({time_dim: 0}),
+            y_dim,
+            x_dim,
+        )
         mesh = _draw_mesh(ax, x_vals, y_vals, frame_2d, proj_spec, cmap, vmin, vmax)
         _decorate_axes(
             ax,
@@ -394,6 +406,199 @@ def _build_multi_param_figure(
     return fig, panels, arrays
 
 
+_BATCH_TARGET_BYTES = 128 * 1024 * 1024
+_MAX_BATCH_FRAMES = 32
+_MIN_ASYNC_CONCURRENCY = 64
+
+
+def _warn_unfavourable_chunking(
+    ds: xr.Dataset,
+    var_names: list[str],
+    pre_downsample_arrays: list[xr.DataArray],
+    time_dim: str,
+    realization_dim: str | None,
+    mode: PlotMode,
+    n_frames: int,
+    reduced_dims: set[str] | None = None,
+) -> tuple[str, ...]:
+    """Warn when a chunked/sharded store's layout causes heavy read amplification for 2D GIFs.
+
+    ``pre_downsample_arrays`` must be passed before spatial striding so spatial chunk and shard
+    counts reflect the original-grid cells touched by the selection (after any ``--bbox`` crop).
+    """
+    excluded_from_pinned = {time_dim} | (reduced_dims or set())
+    if mode == "ensemble_grid" and realization_dim is not None:
+        excluded_from_pinned.add(realization_dim)
+
+    messages: list[str] = []
+    for var_name, sel_da in zip(var_names, pre_downsample_arrays, strict=False):
+        raw_da = ds[var_name]
+        if raw_da.chunks is None or sel_da.chunks is None:
+            continue
+
+        v_y_dim, v_x_dim = detect_spatial_dims(sel_da)
+        keep_dims = excluded_from_pinned | {v_y_dim, v_x_dim}
+        issues: list[str] = []
+
+        # 1. Pinned dimensions (e.g. init_time, pressure_level) with chunk size > 1.
+        for axis, dim in enumerate(raw_da.dims):
+            dim_str = str(dim)
+            if dim_str not in keep_dims and raw_da.sizes[dim] > 1 and raw_da.chunks[axis]:
+                c_size = int(raw_da.chunks[axis][0])
+                if c_size > 1:
+                    issues.append(
+                        f"pinned dimension '{dim_str}' has chunk size {c_size} "
+                        f"(reads {c_size}x extra slices per chunk)"
+                    )
+
+        # 2. Very large chunks along the animated time dimension (check raw_da for stored size).
+        if time_dim in raw_da.dims:
+            t_axis = raw_da.dims.index(time_dim)
+            if raw_da.chunks[t_axis]:
+                t_chunk = int(raw_da.chunks[t_axis][0])
+                if t_chunk > _MAX_BATCH_FRAMES:
+                    issues.append(
+                        f"'{time_dim}' has {t_chunk} steps per chunk "
+                        f"(decoding more timesteps per batch than the {n_frames} rendered frame(s) "
+                        "may need)"
+                        if n_frames < t_chunk
+                        else f"'{time_dim}' has {t_chunk} steps per chunk (exceeds batch size "
+                        f"{_MAX_BATCH_FRAMES})"
+                    )
+
+        # 3. Many small spatial chunks/shards per 2D frame (measured on pre-strided selection).
+        shards = raw_da.encoding.get("shards")
+        if v_y_dim in sel_da.dims and v_x_dim in sel_da.dims:
+            y_axis = sel_da.dims.index(v_y_dim)
+            x_axis = sel_da.dims.index(v_x_dim)
+            if shards is not None and v_y_dim in raw_da.dims and v_x_dim in raw_da.dims:
+                raw_y = raw_da.dims.index(v_y_dim)
+                raw_x = raw_da.dims.index(v_x_dim)
+                n_spatial = math.ceil(sel_da.sizes[v_y_dim] / int(shards[raw_y])) * math.ceil(
+                    sel_da.sizes[v_x_dim] / int(shards[raw_x])
+                )
+                unit = "shards"
+            else:
+                n_spatial = len(sel_da.chunks[y_axis]) * len(sel_da.chunks[x_axis])
+                unit = "chunks"
+            if n_spatial > 64:
+                issues.append(
+                    f"{n_spatial} spatial {unit} per frame (pass --bbox to crop a region)"
+                )
+
+        if issues:
+            msg = (
+                f"Variable '{var_name}' is chunked unfavourably for 2D time-slice rendering: "
+                + "; ".join(issues)
+                + "."
+            )
+            messages.append(msg)
+            warnings.warn(msg, UserWarning, stacklevel=3)
+    return tuple(messages)
+
+
+def _frame_batch_size(arrays: list[xr.DataArray], time_dim: str) -> int:
+    """Choose a memory-bounded batch size along ``time_dim``, aligned to time chunks."""
+    bytes_per_frame = 0
+    time_chunks: list[int] = []
+    for da in arrays:
+        other_elems = 1
+        for dim, size in da.sizes.items():
+            if str(dim) != time_dim:
+                other_elems *= int(size)
+        bytes_per_frame += other_elems * max(1, da.dtype.itemsize)
+        if da.chunks is not None and time_dim in da.dims:
+            t_axis = da.dims.index(time_dim)
+            if da.chunks[t_axis]:
+                c = int(da.chunks[t_axis][0])
+                if c > 1:
+                    time_chunks.append(c)
+
+    max_by_mem = max(1, _BATCH_TARGET_BYTES // max(1, bytes_per_frame))
+    max_frames = min(_MAX_BATCH_FRAMES, max_by_mem)
+    if not time_chunks:
+        return max(1, max_frames)
+
+    combined_lcm = math.lcm(*time_chunks)
+    if combined_lcm <= max_frames:
+        # Align to the LCM so multi-parameter variables with different time chunks all align.
+        return max(1, (max_frames // combined_lcm) * combined_lcm)
+
+    fitting = [c for c in time_chunks if c <= max_frames]
+    if fitting:
+        best = max(fitting)
+        return max(1, (max_frames // best) * best)
+    return max(1, max_frames)
+
+
+def _fetch_frame_batch(
+    arrays: list[xr.DataArray],
+    time_dim: str,
+    realization_dim: str | None,
+    mode: PlotMode,
+    start: int,
+    end: int,
+) -> list[list[xr.DataArray]]:
+    """Fetch ``[start, end)`` along ``time_dim`` in one compute call and split per frame."""
+    n_steps = end - start
+    if mode == "ensemble_grid":
+        assert realization_dim is not None
+        batch_all = arrays[0].isel({time_dim: slice(start, end)}).compute()
+        n_members = batch_all.sizes[realization_dim]
+        return [
+            [batch_all.isel({time_dim: offset, realization_dim: m}) for m in range(n_members)]
+            for offset in range(n_steps)
+        ]
+
+    computed = dask.compute(*[da.isel({time_dim: slice(start, end)}) for da in arrays])
+    return [[da.isel({time_dim: offset}) for da in computed] for offset in range(n_steps)]
+
+
+def _iter_frame_slices(
+    arrays: list[xr.DataArray],
+    time_dim: str,
+    realization_dim: str | None,
+    mode: PlotMode,
+    n_frames: int,
+) -> Iterator[list[xr.DataArray]]:
+    """Yield per-frame panel slices for ``t_idx = 1..n_frames-1`` with batch prefetching."""
+    if n_frames <= 1:
+        return
+
+    batch_size = _frame_batch_size(arrays, time_dim)
+    # Anchor batch boundaries at index 0 (while skipping already-drawn frame 0) so
+    # chunk-aligned batches never straddle chunk boundaries.
+    batches: list[tuple[int, int]] = []
+    first_end = min(batch_size, n_frames)
+    if first_end > 1:
+        batches.append((1, first_end))
+    for start in range(batch_size, n_frames, batch_size):
+        batches.append((start, min(start + batch_size, n_frames)))
+    is_chunked = any(da.chunks is not None for da in arrays)
+
+    if len(batches) > 1 and is_chunked:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                _fetch_frame_batch, arrays, time_dim, realization_dim, mode, *batches[0]
+            )
+            for idx, _batch in enumerate(batches):
+                batch_frames = future.result()
+                if idx + 1 < len(batches):
+                    future = executor.submit(
+                        _fetch_frame_batch,
+                        arrays,
+                        time_dim,
+                        realization_dim,
+                        mode,
+                        *batches[idx + 1],
+                    )
+                yield from batch_frames
+        return
+
+    for start, end in batches:
+        yield from _fetch_frame_batch(arrays, time_dim, realization_dim, mode, start, end)
+
+
 def create_gif(
     source: str | Path | xr.Dataset | OpenedDatastore,
     config: RenderConfig,
@@ -401,6 +606,23 @@ def create_gif(
     on_frame: Callable[[int, int], None] | None = None,
 ) -> RenderResult:
     """Load a datastore, resolve parameters/coords, render frames, and write an animated GIF."""
+    current_concurrency = int(zarr.config.get("async.concurrency", 10))
+    zarr_ctx = (
+        zarr.config.set({"async.concurrency": _MIN_ASYNC_CONCURRENCY})
+        if current_concurrency < _MIN_ASYNC_CONCURRENCY
+        else nullcontext()
+    )
+    with zarr_ctx:
+        return _create_gif_impl(source, config, store_options=store_options, on_frame=on_frame)
+
+
+def _create_gif_impl(
+    source: str | Path | xr.Dataset | OpenedDatastore,
+    config: RenderConfig,
+    store_options: StoreOptions | None = None,
+    on_frame: Callable[[int, int], None] | None = None,
+) -> RenderResult:
+    """Internal implementation of ``create_gif``."""
     opened = (
         source
         if isinstance(source, OpenedDatastore)
@@ -430,6 +652,21 @@ def create_gif(
         ds, var_names, spec
     )
 
+    reduced_dims: set[str] = set()
+    if config.reduce is not None:
+        rdim = config.realization_dim or detect_realization_dim(ds, [ds[v] for v in var_names])
+        if rdim is not None:
+            reduced_dims.add(rdim)
+    chunking_warnings = _warn_unfavourable_chunking(
+        ds,
+        var_names,
+        arrays,
+        time_dim=time_dim,
+        realization_dim=realization_dim,
+        mode=mode,
+        n_frames=len(time_labels),
+        reduced_dims=reduced_dims,
+    )
     arrays = [
         downsample_spatial(a, coarsen=config.coarsen, max_pixels=config.max_pixels) for a in arrays
     ]
@@ -464,6 +701,7 @@ def create_gif(
         fixed.append(f"ensemble {config.reduce}")
     fixed_line = " · ".join(part for part in fixed if part)
 
+    fetch_arrays = [arrays[0]] if mode == "ensemble_grid" else panel_arrays
     n_frames = len(time_labels)
     # Auto colour bounds come from a sample of frames, so unsampled frames can exceed them.
     # --robust clips by design and explicit bounds are the user's choice, so only check
@@ -472,34 +710,30 @@ def create_gif(
     check_high = config.vmax is None and not config.robust
     clipped_frames = 0
     frames = []
-    for t_idx, t_label in enumerate(time_labels):
-        if t_idx > 0:
-            if mode == "ensemble_grid":
-                # Load every member of the frame in one read, then split in memory: members
-                # usually share chunks, which per-member reads would decode once per member.
-                frame_all = arrays[0].isel({time_dim: t_idx}).compute()
-                frame_slices = [
-                    frame_all.isel({realization_dim: i}) for i in range(len(panel_arrays))
-                ]
-            else:
-                # Different variables: one compute so dask can read them concurrently.
-                frame_slices = dask.compute(
-                    *[p_da.isel({time_dim: t_idx}) for p_da in panel_arrays]
-                )
-            for panel, frame_da in zip(panels, frame_slices, strict=True):
-                _update_panel(panel, _extract_2d_values(frame_da, panel.y_dim, panel.x_dim))
-        if (check_low or check_high) and any(
-            _panel_exceeds_bounds(panel, check_low, check_high) for panel in panels
-        ):
-            clipped_frames += 1
+    with closing(
+        _iter_frame_slices(fetch_arrays, time_dim, realization_dim, mode, n_frames)
+    ) as frame_iter:
+        for t_idx, t_label in enumerate(time_labels):
+            if t_idx > 0:
+                frame_slices = next(frame_iter)
+                for panel, frame_da in zip(panels, frame_slices, strict=True):
+                    _update_panel(panel, _extract_2d_values(frame_da, panel.y_dim, panel.x_dim))
+            if (check_low or check_high) and any(
+                _panel_exceeds_bounds(panel, check_low, check_high) for panel in panels
+            ):
+                clipped_frames += 1
 
-        suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
-        if fixed_line:
-            suptitle = f"{suptitle}\n{fixed_line}"
-        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", wrap=True)
-        frames.append(figure_to_quantized_frame(fig, palette=frames[0] if frames else None))
-        if on_frame is not None:
-            on_frame(t_idx + 1, n_frames)
+            suptitle = f"{header_prefix} — {t_label}" if header_prefix else t_label
+            if fixed_line:
+                suptitle = f"{suptitle}\n{fixed_line}"
+            fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", wrap=True)
+            frames.append(figure_to_quantized_frame(fig, palette=frames[0] if frames else None))
+            if t_idx == 0 and n_frames > 1:
+                # Layout was computed on frame 0; freezing it avoids re-running
+                # constrained_layout on every subsequent frame when only suptitle changes.
+                fig.set_layout_engine("none")
+            if on_frame is not None:
+                on_frame(t_idx + 1, n_frames)
 
     out_path = save_gif(
         frames,
@@ -519,4 +753,5 @@ def create_gif(
         n_panels=len(panels),
         file_size_bytes=out_path.stat().st_size,
         clipped_frames=clipped_frames,
+        chunking_warnings=chunking_warnings,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Annotated
 
@@ -385,7 +386,13 @@ def render_cmd(
             def _on_frame(done: int, total: int) -> None:
                 progress.update(task_id, total=total, completed=done)
 
-            result = create_gif(source, cfg, store_options=store_opts, on_frame=_on_frame)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=".*chunked unfavourably.*",
+                    category=UserWarning,
+                )
+                result = create_gif(source, cfg, store_options=store_opts, on_frame=_on_frame)
 
         size_kb = result.file_size_bytes / 1024.0
         console.print(
@@ -408,6 +415,8 @@ def render_cmd(
                 "Set --vmin/--vmax to fix the scale.",
                 soft_wrap=True,
             )
+        for msg in result.chunking_warnings:
+            console.print(f"[yellow]Warning:[/yellow] {msg}", soft_wrap=True)
     except (
         DatastoreOpenError,
         ParameterResolutionError,
