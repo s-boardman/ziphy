@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling>=1.25.0", "hatch-vcs"]
 build-backend = "hatchling.build"
 
 [project]
 name = "ziphy"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Animate meteorological Zarr, Icechunk, and virtual Zarr datastores into GIFs across time, parameters, and ensemble realizations."
 readme = "README.md"
 license = { text = "MIT" }
@@ -69,6 +69,9 @@ ziphy = "ziphy.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ziphy"]
+
+[tool.hatch.version]
+source = "vcs"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
