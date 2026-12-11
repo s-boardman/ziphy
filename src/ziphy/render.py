@@ -24,6 +24,7 @@ from ziphy.coords import (
     ReduceOp,
     SelectionSpec,
     describe_fixed_coords,
+    detect_realization_dim,
     detect_spatial_dims,
     prepare_selection,
 )
@@ -91,6 +92,7 @@ class RenderResult:
     n_panels: int
     file_size_bytes: int
     clipped_frames: int = 0
+    chunking_warnings: tuple[str, ...] = ()
 
 
 @dataclass
@@ -412,24 +414,30 @@ _MIN_ASYNC_CONCURRENCY = 64
 def _warn_unfavourable_chunking(
     ds: xr.Dataset,
     var_names: list[str],
-    selected_arrays: list[xr.DataArray],
+    pre_downsample_arrays: list[xr.DataArray],
     time_dim: str,
     realization_dim: str | None,
     mode: PlotMode,
-    y_dim: str,
-    x_dim: str,
     n_frames: int,
-) -> None:
-    """Warn when a chunked/sharded store's layout causes heavy read amplification for 2D GIFs."""
-    keep_dims = {time_dim, y_dim, x_dim}
-    if mode == "ensemble_grid" and realization_dim is not None:
-        keep_dims.add(realization_dim)
+    reduced_dims: set[str] | None = None,
+) -> tuple[str, ...]:
+    """Warn when a chunked/sharded store's layout causes heavy read amplification for 2D GIFs.
 
-    for var_name, sel_da in zip(var_names, selected_arrays, strict=False):
+    ``pre_downsample_arrays`` must be passed before spatial striding so spatial chunk and shard
+    counts reflect the original-grid cells touched by the selection (after any ``--bbox`` crop).
+    """
+    excluded_from_pinned = {time_dim} | (reduced_dims or set())
+    if mode == "ensemble_grid" and realization_dim is not None:
+        excluded_from_pinned.add(realization_dim)
+
+    messages: list[str] = []
+    for var_name, sel_da in zip(var_names, pre_downsample_arrays, strict=False):
         raw_da = ds[var_name]
         if raw_da.chunks is None or sel_da.chunks is None:
             continue
 
+        v_y_dim, v_x_dim = detect_spatial_dims(sel_da)
+        keep_dims = excluded_from_pinned | {v_y_dim, v_x_dim}
         issues: list[str] = []
 
         # 1. Pinned dimensions (e.g. init_time, pressure_level) with chunk size > 1.
@@ -458,16 +466,16 @@ def _warn_unfavourable_chunking(
                         f"{_MAX_BATCH_FRAMES})"
                     )
 
-        # 3. Many small spatial chunks per 2D frame (check shards if sharded).
+        # 3. Many small spatial chunks/shards per 2D frame (measured on pre-strided selection).
         shards = raw_da.encoding.get("shards")
-        if y_dim in sel_da.dims and x_dim in sel_da.dims:
-            y_axis = sel_da.dims.index(y_dim)
-            x_axis = sel_da.dims.index(x_dim)
-            if shards is not None and y_dim in raw_da.dims and x_dim in raw_da.dims:
-                raw_y = raw_da.dims.index(y_dim)
-                raw_x = raw_da.dims.index(x_dim)
-                n_spatial = math.ceil(sel_da.sizes[y_dim] / int(shards[raw_y])) * math.ceil(
-                    sel_da.sizes[x_dim] / int(shards[raw_x])
+        if v_y_dim in sel_da.dims and v_x_dim in sel_da.dims:
+            y_axis = sel_da.dims.index(v_y_dim)
+            x_axis = sel_da.dims.index(v_x_dim)
+            if shards is not None and v_y_dim in raw_da.dims and v_x_dim in raw_da.dims:
+                raw_y = raw_da.dims.index(v_y_dim)
+                raw_x = raw_da.dims.index(v_x_dim)
+                n_spatial = math.ceil(sel_da.sizes[v_y_dim] / int(shards[raw_y])) * math.ceil(
+                    sel_da.sizes[v_x_dim] / int(shards[raw_x])
                 )
                 unit = "shards"
             else:
@@ -479,13 +487,14 @@ def _warn_unfavourable_chunking(
                 )
 
         if issues:
-            warnings.warn(
+            msg = (
                 f"Variable '{var_name}' is chunked unfavourably for 2D time-slice rendering: "
                 + "; ".join(issues)
-                + ".",
-                UserWarning,
-                stacklevel=3,
+                + "."
             )
+            messages.append(msg)
+            warnings.warn(msg, UserWarning, stacklevel=3)
+    return tuple(messages)
 
 
 def _frame_batch_size(arrays: list[xr.DataArray], time_dim: str) -> int:
@@ -504,10 +513,11 @@ def _frame_batch_size(arrays: list[xr.DataArray], time_dim: str) -> int:
                 time_chunk = max(time_chunk, int(da.chunks[t_axis][0]))
 
     max_by_mem = max(1, _BATCH_TARGET_BYTES // max(1, bytes_per_frame))
-    batch_size = min(_MAX_BATCH_FRAMES, max_by_mem)
-    if time_chunk > 1 and time_chunk <= max_by_mem:
+    max_frames = min(_MAX_BATCH_FRAMES, max_by_mem)
+    batch_size = max_frames
+    if time_chunk > 1 and time_chunk <= max_frames:
         # Align to whole time chunks so multi-timestep chunks/shards are decoded once.
-        batch_size = max(time_chunk, (batch_size // time_chunk) * time_chunk)
+        batch_size = (max_frames // time_chunk) * time_chunk
     return max(1, batch_size)
 
 
@@ -546,7 +556,14 @@ def _iter_frame_slices(
         return
 
     batch_size = _frame_batch_size(arrays, time_dim)
-    batches = [(s, min(s + batch_size, n_frames)) for s in range(1, n_frames, batch_size)]
+    # Anchor batch boundaries at index 0 (while skipping already-drawn frame 0) so
+    # chunk-aligned batches never straddle chunk boundaries.
+    batches: list[tuple[int, int]] = []
+    first_end = min(batch_size, n_frames)
+    if first_end > 1:
+        batches.append((1, first_end))
+    for start in range(batch_size, n_frames, batch_size):
+        batches.append((start, min(start + batch_size, n_frames)))
     is_chunked = any(da.chunks is not None for da in arrays)
 
     if len(batches) > 1 and is_chunked:
@@ -625,20 +642,24 @@ def _create_gif_impl(
         ds, var_names, spec
     )
 
-    arrays = [
-        downsample_spatial(a, coarsen=config.coarsen, max_pixels=config.max_pixels) for a in arrays
-    ]
-    _warn_unfavourable_chunking(
+    reduced_dims: set[str] = set()
+    if config.reduce is not None:
+        rdim = config.realization_dim or detect_realization_dim(ds, [ds[v] for v in var_names])
+        if rdim is not None:
+            reduced_dims.add(rdim)
+    chunking_warnings = _warn_unfavourable_chunking(
         ds,
         var_names,
         arrays,
         time_dim=time_dim,
         realization_dim=realization_dim,
         mode=mode,
-        y_dim=y_dim,
-        x_dim=x_dim,
         n_frames=len(time_labels),
+        reduced_dims=reduced_dims,
     )
+    arrays = [
+        downsample_spatial(a, coarsen=config.coarsen, max_pixels=config.max_pixels) for a in arrays
+    ]
 
     if mode == "ensemble_grid":
         assert realization_dim is not None
@@ -722,4 +743,5 @@ def _create_gif_impl(
         n_panels=len(panels),
         file_size_bytes=out_path.stat().st_size,
         clipped_frames=clipped_frames,
+        chunking_warnings=chunking_warnings,
     )

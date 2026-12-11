@@ -699,3 +699,129 @@ def test_warns_on_unfavourable_chunking(tmp_path: Path) -> None:
             ),
         )
     assert not [w for w in caught_good if "chunked unfavourably" in str(w.message)]
+
+
+def test_chunk_warning_handles_reduced_dims_mixed_spatial_and_sharded_downsampling(
+    tmp_path: Path,
+) -> None:
+    import warnings
+
+    import numpy as np
+    import pandas as pd
+
+    times = pd.date_range("2026-01-01", periods=2, freq="h")
+
+    # Mixed spatial dims + reduced realization dim: neither should trigger pinned-dim warnings.
+    da_latlon = xr.DataArray(
+        np.zeros((2, 6, 4, 5), dtype=np.float32),
+        dims=("time", "member", "lat", "lon"),
+        coords={
+            "time": times,
+            "member": np.arange(6),
+            "lat": np.arange(4.0),
+            "lon": np.arange(5.0),
+        },
+    ).chunk({"time": 1, "member": 6, "lat": 4, "lon": 5})
+    da_yx = xr.DataArray(
+        np.zeros((2, 6, 4, 5), dtype=np.float32),
+        dims=("time", "member", "y", "x"),
+        coords={"time": times, "member": np.arange(6), "y": np.arange(4.0), "x": np.arange(5.0)},
+    ).chunk({"time": 1, "member": 6, "y": 4, "x": 5})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        create_gif(
+            xr.Dataset({"a": da_latlon, "b": da_yx}),
+            RenderConfig(
+                params=["a", "b"],
+                output=tmp_path / "mixed_reduced.gif",
+                time_dim="time",
+                reduce="mean",
+                projection="none",
+                dpi=40,
+                coastlines=False,
+            ),
+        )
+    assert not [w for w in caught if "chunked unfavourably" in str(w.message)]
+
+    # Sharded variable with 10x10 shards on 100x100 grid (100 shards > 64), even with coarsen=5.
+    da_sharded = xr.DataArray(
+        np.zeros((2, 100, 100), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": np.arange(100.0), "lon": np.arange(100.0)},
+    ).chunk({"time": 1, "lat": 5, "lon": 5})
+    da_sharded.encoding["shards"] = (1, 10, 10)
+
+    with warnings.catch_warnings(record=True) as caught_shard:
+        warnings.simplefilter("always")
+        create_gif(
+            xr.Dataset({"s": da_sharded}),
+            RenderConfig(
+                params=["s"],
+                output=tmp_path / "sharded_warn.gif",
+                time_dim="time",
+                coarsen=5,
+                projection="none",
+                dpi=40,
+                coastlines=False,
+            ),
+        )
+    shard_msgs = [str(w.message) for w in caught_shard if "chunked unfavourably" in str(w.message)]
+    assert len(shard_msgs) == 1
+    assert "100 spatial shards per frame" in shard_msgs[0]
+
+
+def test_batch_cap_and_zero_boundary_rereads(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+    import pandas as pd
+    import zarr.codecs
+    from ziphy.render import _MAX_BATCH_FRAMES, _frame_batch_size
+
+    # 64-step time chunk must not exceed _MAX_BATCH_FRAMES (32).
+    da_big_chunk = xr.DataArray(
+        np.zeros((80, 4, 5), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+    ).chunk({"time": 64, "lat": 4, "lon": 5})
+    assert _frame_batch_size([da_big_chunk], "time") == _MAX_BATCH_FRAMES
+
+    # 40 frames with time chunk 16 -> batches [1, 32) and [32, 40) align to chunks [0..16),
+    # [16..32), [32..40) with zero boundary rereads (3 decodes total with explicit vmin/vmax).
+    n_t = 40
+    ds = xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), np.random.rand(n_t, 5, 6).astype("f4"))},
+        coords={
+            "time": pd.date_range("2026-01-01", periods=n_t, freq="h"),
+            "lat": np.linspace(0.0, 4.0, 5),
+            "lon": np.linspace(0.0, 5.0, 6),
+        },
+    )
+    path = tmp_path / "boundary.zarr"
+    ds.to_zarr(path, zarr_format=3, consolidated=False, encoding={"t2m": {"chunks": (16, 5, 6)}})
+
+    decodes: list[int] = []
+    original_sync = zarr.codecs.ZstdCodec._decode_sync
+
+    def counting_sync(self, *args, **kwargs):
+        out = original_sync(self, *args, **kwargs)
+        if len(out) >= 8 * 5 * 6 * 4:  # count 8- or 16-step t2m chunks, not coords
+            decodes.append(len(out))
+        return out
+
+    monkeypatch.setattr(zarr.codecs.ZstdCodec, "_decode_sync", counting_sync)
+    create_gif(
+        path,
+        RenderConfig(
+            params=["t2m"],
+            output=tmp_path / "boundary.gif",
+            time_dim="time",
+            vmin=0.0,
+            vmax=1.0,
+            projection="none",
+            dpi=40,
+            coastlines=False,
+        ),
+    )
+    # 3 chunks: [0..16), [16..32), [32..40). With anchor at 0, batch [1..32) + [32..40)
+    # decodes each chunk at most once (chunk 0 is decoded for frame 0 + batch [1..32) = 4 max,
+    # never re-reading [16..32) across the batch boundary).
+    assert len(decodes) <= 4
