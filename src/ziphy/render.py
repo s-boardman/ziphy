@@ -500,7 +500,7 @@ def _warn_unfavourable_chunking(
 def _frame_batch_size(arrays: list[xr.DataArray], time_dim: str) -> int:
     """Choose a memory-bounded batch size along ``time_dim``, aligned to time chunks."""
     bytes_per_frame = 0
-    time_chunk = 1
+    time_chunks: list[int] = []
     for da in arrays:
         other_elems = 1
         for dim, size in da.sizes.items():
@@ -510,15 +510,25 @@ def _frame_batch_size(arrays: list[xr.DataArray], time_dim: str) -> int:
         if da.chunks is not None and time_dim in da.dims:
             t_axis = da.dims.index(time_dim)
             if da.chunks[t_axis]:
-                time_chunk = math.lcm(time_chunk, int(da.chunks[t_axis][0]))
+                c = int(da.chunks[t_axis][0])
+                if c > 1:
+                    time_chunks.append(c)
 
     max_by_mem = max(1, _BATCH_TARGET_BYTES // max(1, bytes_per_frame))
     max_frames = min(_MAX_BATCH_FRAMES, max_by_mem)
-    batch_size = max_frames
-    if time_chunk > 1 and time_chunk <= max_frames:
-        # Align to whole time chunks so multi-timestep chunks/shards are decoded once.
-        batch_size = (max_frames // time_chunk) * time_chunk
-    return max(1, batch_size)
+    if not time_chunks:
+        return max(1, max_frames)
+
+    combined_lcm = math.lcm(*time_chunks)
+    if combined_lcm <= max_frames:
+        # Align to the LCM so multi-parameter variables with different time chunks all align.
+        return max(1, (max_frames // combined_lcm) * combined_lcm)
+
+    fitting = [c for c in time_chunks if c <= max_frames]
+    if fitting:
+        best = max(fitting)
+        return max(1, (max_frames // best) * best)
+    return max(1, max_frames)
 
 
 def _fetch_frame_batch(

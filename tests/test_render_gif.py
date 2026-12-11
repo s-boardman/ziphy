@@ -784,6 +784,23 @@ def test_batch_cap_and_zero_boundary_rereads(tmp_path: Path, monkeypatch) -> Non
     ).chunk({"time": 64, "lat": 4, "lon": 5})
     assert _frame_batch_size([da_big_chunk], "time") == _MAX_BATCH_FRAMES
 
+    # Multi-parameter variables with 6-step and 8-step time chunks align to LCM (24).
+    da_6 = xr.DataArray(
+        np.zeros((80, 4, 5), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+    ).chunk({"time": 6, "lat": 4, "lon": 5})
+    da_8 = xr.DataArray(
+        np.zeros((80, 4, 5), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+    ).chunk({"time": 8, "lat": 4, "lon": 5})
+    da_7 = xr.DataArray(
+        np.zeros((80, 4, 5), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+    ).chunk({"time": 7, "lat": 4, "lon": 5})
+    assert _frame_batch_size([da_6, da_8], "time") == 24
+    # When LCM (56) exceeds _MAX_BATCH_FRAMES (32), fall back to best fitting chunk (8 -> 32).
+    assert _frame_batch_size([da_7, da_8], "time") == 32
+
     # 40 frames with time chunk 16 -> batches [1, 32) and [32, 40) align to chunks [0..16),
     # [16..32), [32..40) with zero boundary rereads (3 decodes total with explicit vmin/vmax).
     n_t = 40
